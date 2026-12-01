@@ -85,6 +85,119 @@ class InstagramLoginTest {
         assertFalse(login["User-Agent"]!!.contains(InstagramDevice.APP_VERSION))
     }
 
+    @Test fun webSessionUsesWebsiteDirectHeadersAndHost() {
+        val browser = InstagramDevice.WEB_USER_AGENT
+        val app = InstagramDevice.userAgent()
+        assertEquals(
+            InstagramLogin.SessionSurface.WEB,
+            InstagramLogin.sessionSurface(null, null, "session-cookie"),
+        )
+        assertEquals(
+            InstagramLogin.SessionSurface.WEB,
+            InstagramLogin.sessionSurface("web", "Bearer stale", "session-cookie"),
+        )
+        assertEquals(
+            InstagramLogin.SessionSurface.APP,
+            InstagramLogin.sessionSurface(null, "Bearer IGT:2:abc", "session-cookie"),
+        )
+        assertEquals(
+            InstagramLogin.SessionSurface.APP,
+            InstagramLogin.sessionSurface("app", null, "session-cookie"),
+        )
+
+        val web = direct(InstagramLogin.SessionSurface.WEB, browser, app, "Bearer stale")
+        assertEquals(InstagramLogin.WEB_API_BASE, web.base)
+        assertEquals(InstagramLogin.WEB_ORIGIN, web.origin)
+        assertEquals(
+            "https://www.instagram.com/api/v1/direct_v2/inbox/",
+            "${web.base}/direct_v2/inbox/",
+        )
+        assertEquals(
+            "https://www.instagram.com/api/v1/direct_v2/threads/broadcast/text/",
+            "${web.base}/direct_v2/threads/broadcast/text/",
+        )
+        assertEquals(browser, web.headers["User-Agent"])
+        assertEquals(InstagramDevice.WEB_APP_ID, web.headers["X-IG-App-ID"])
+        assertEquals("csrf-cookie", web.headers["X-CSRFToken"])
+        assertEquals(InstagramLogin.WEB_DIRECT_REFERER, web.headers["Referer"])
+        assertEquals("https://www.instagram.com", web.headers["Origin"])
+        val cookie = web.headers["Cookie"]!!
+        assertTrue(cookie.contains("sessionid=session-cookie"))
+        assertTrue(cookie.contains("csrftoken=csrf-cookie"))
+        assertTrue(cookie.contains("ds_user_id=42"))
+        assertFalse(web.headers.containsKey("Authorization"))
+        assertFalse(web.headers.containsKey("X-IG-Capabilities"))
+        assertFalse(web.headers.containsKey("X-Bloks-Version-Id"))
+        assertFalse(web.headers.containsKey("X-IG-Android-ID"))
+        assertFalse(web.headers["User-Agent"]!!.startsWith("Instagram "))
+        assertFalse(web.headers["User-Agent"]!!.contains(InstagramDevice.APP_VERSION))
+
+        val mobile = direct(InstagramLogin.SessionSurface.APP, browser, app, "Bearer IGT:2:abc")
+        assertEquals(InstagramLogin.APP_API_BASE, mobile.base)
+        assertEquals(InstagramLogin.APP_ORIGIN, mobile.origin)
+        assertEquals(
+            "https://i.instagram.com/api/v1/direct_v2/inbox/",
+            "${mobile.base}/direct_v2/inbox/",
+        )
+        assertEquals(
+            "https://i.instagram.com/api/v1/direct_v2/threads/broadcast/text/",
+            "${mobile.base}/direct_v2/threads/broadcast/text/",
+        )
+        assertEquals(app, mobile.headers["User-Agent"])
+        assertEquals(InstagramDevice.APP_ID, mobile.headers["X-IG-App-ID"])
+        assertEquals(InstagramDevice.CAPABILITIES, mobile.headers["X-IG-Capabilities"])
+        assertEquals(InstagramDevice.BLOKS_VERSION_ID, mobile.headers["X-Bloks-Version-Id"])
+        assertEquals("android-deadbeef", mobile.headers["X-IG-Android-ID"])
+        assertEquals("Bearer IGT:2:abc", mobile.headers["Authorization"])
+        assertEquals("csrftoken=csrf-cookie; sessionid=session-cookie", mobile.headers["Cookie"])
+        assertFalse(mobile.headers.containsKey("X-CSRFToken"))
+        assertFalse(mobile.headers["User-Agent"]!!.contains("Chrome/"))
+    }
+
+    @Test fun inboxFailureLogKeepsTheStatusAndDropsSecrets() {
+        val raw = """
+            {"status":"fail","status_code":"400","message":"hello secret dm",
+             "content":{"status":"Prompt has contribution","error_code":4415001,
+             "text":"hey there secret","sessionid":"TOKENVALUE"}}
+        """.trimIndent()
+        val redacted = InstagramLogin.redactForLog(raw)
+        assertTrue(redacted.contains("status=fail"))
+        assertTrue(redacted.contains("status_code=400"))
+        assertTrue(redacted.contains("error_code=4415001"))
+        assertTrue(redacted.contains("Prompt has contribution"))
+        assertFalse(redacted.contains("TOKENVALUE"))
+        assertFalse(redacted.contains("hello secret dm"))
+        assertFalse(redacted.contains("hey there secret"))
+        assertFalse(redacted.contains("sessionid"))
+        assertTrue(redacted.length <= 180)
+
+        val plain = InstagramLogin.redactForLog("nope sessionid=SUPERSECRET csrftoken=ALSOSECRET")
+        assertFalse(plain.contains("SUPERSECRET"))
+        assertFalse(plain.contains("ALSOSECRET"))
+        assertTrue(plain.contains("sessionid=redacted"))
+    }
+
+    private fun direct(
+        surface: InstagramLogin.SessionSurface,
+        browser: String,
+        app: String,
+        authorization: String,
+    ) = InstagramLogin.directTransport(
+        surface = surface,
+        browserUserAgent = browser,
+        appUserAgent = app,
+        csrf = "csrf-cookie",
+        sessionId = "session-cookie",
+        userId = "42",
+        wwwClaim = "0",
+        mid = "mid-1",
+        rur = "rur-1",
+        authorization = authorization,
+        androidId = "android-deadbeef",
+        deviceId = "device-guid",
+        familyDeviceId = "family-guid",
+    )
+
     @Test fun webLoginPageSuppliesTheVersion10Key() {
         val html = """
             <html><script>

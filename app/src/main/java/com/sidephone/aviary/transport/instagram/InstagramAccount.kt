@@ -36,6 +36,8 @@ class InstagramAccount(context: Context) {
     var sessionId: String? by str("session_id")        // sessionid cookie
     var csrfToken: String? by str("csrf_token")
     var rur: String? by str("rur")
+    /** "web" after instagram.com login, "app" after the private Android login. Null on older sessions. */
+    var sessionSurface: String? by str("session_surface")
 
     /** A mobile bearer or a web session cookie is enough to resume. */
     val isLoggedIn: Boolean get() = userId != null && (authorization != null || !sessionId.isNullOrBlank())

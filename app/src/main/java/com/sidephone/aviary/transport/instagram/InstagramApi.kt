@@ -18,8 +18,10 @@ import java.util.concurrent.TimeUnit
  * device from [InstagramDevice] and the saved session from [InstagramAccount] on every call, and
  * captures the rotating auth headers Instagram hands back. Login uses the instagram.com website
  * with the device's browser user agent — the legacy `accounts/login/` endpoint answers every
- * Android app version with "out of date". Covers the enc_password flow + 2FA/checkpoint
- * detection, the DM inbox, thread history, and sending text.
+ * Android app version with "out of date". A session from that website login is then used for
+ * the inbox and sends on `www.instagram.com/api/v1` with the website app id. Presenting the
+ * same cookie to `i.instagram.com` as Android 454 is rejected (HTTP 400, error 4415001).
+ * A session that actually logged in through the private Android client still uses that client.
  */
 class InstagramApi(
     private val device: InstagramDevice,
@@ -30,7 +32,7 @@ class InstagramApi(
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    private val base = "https://i.instagram.com/api/v1"
+    private val base = InstagramLogin.APP_API_BASE
     private val webLogin = InstagramLogin.WEB_LOGIN_URL
     private val webAjax = "https://www.instagram.com/api/v1/web/accounts/login/ajax/"
 
@@ -51,31 +53,50 @@ class InstagramApi(
 
     // ---- headers -----------------------------------------------------------
 
-    private fun Request.Builder.commonHeaders(appId: String = InstagramDevice.APP_ID): Request.Builder = apply {
-        header("User-Agent", device.userAgent)
-        header("X-IG-App-ID", appId)
-        header("X-IG-App-Locale", "en_US")
-        header("X-IG-Capabilities", InstagramDevice.CAPABILITIES)
-        header("X-IG-Connection-Type", "WIFI")
-        header("X-IG-Device-ID", device.deviceId)
-        header("X-IG-Family-Device-ID", device.familyDeviceId)
-        header("X-IG-Android-ID", device.androidId)
-        header("X-IG-Device-Locale", "en_US")
-        header("X-IG-Mapped-Locale", "en_US")
-        header("X-Bloks-Version-Id", InstagramDevice.BLOKS_VERSION_ID)
-        header("X-Bloks-Is-Layout-RTL", "false")
-        header("Accept-Language", "en-US")
-        header("X-IG-WWW-Claim", account.wwwClaim ?: "0")
-        header("IG-INTENDED-USER-ID", account.userId ?: "0")
-        header("X-FB-HTTP-Engine", "Tigon/MNS/TCP")
-        account.mid?.let { header("X-MID", it) }
-        account.authorization?.let { header("Authorization", it) }
-        account.csrfToken?.let { header("Cookie", "csrftoken=$it; sessionid=${account.sessionId ?: ""}") }
+    /** Private Android client. Login fallback only — direct calls use [sessionTransport]. */
+    private fun Request.Builder.commonHeaders(): Request.Builder =
+        applyHeaders(transport(InstagramLogin.SessionSurface.APP).headers)
+
+    private fun sessionTransport(): InstagramLogin.DirectTransport {
+        val stored = account.sessionSurface
+        val surface = InstagramLogin.sessionSurface(stored, account.authorization, account.sessionId)
+        // Remember the inference. Otherwise the first web inbox response can store a bearer and
+        // the next call would be classified as the Android client.
+        if (stored.isNullOrBlank() &&
+            (account.authorization != null || !account.sessionId.isNullOrBlank())
+        ) {
+            account.sessionSurface = surface.name.lowercase()
+        }
+        return transport(surface)
+    }
+
+    private fun transport(surface: InstagramLogin.SessionSurface): InstagramLogin.DirectTransport =
+        InstagramLogin.directTransport(
+            surface = surface,
+            browserUserAgent = if (surface == InstagramLogin.SessionSurface.WEB) device.browserUserAgent() else device.userAgent,
+            appUserAgent = device.userAgent,
+            csrf = account.csrfToken,
+            sessionId = account.sessionId,
+            userId = account.userId,
+            wwwClaim = account.wwwClaim,
+            mid = account.mid,
+            rur = account.rur,
+            authorization = account.authorization,
+            androidId = device.androidId,
+            deviceId = device.deviceId,
+            familyDeviceId = device.familyDeviceId,
+        )
+
+    private fun FormBody.Builder.deviceIfApp(surface: InstagramLogin.SessionSurface): FormBody.Builder = apply {
+        if (surface == InstagramLogin.SessionSurface.APP) add("device_id", device.androidId)
     }
 
     /** Pull the rotating auth headers/cookies Instagram sets on a response into the account. */
     private fun capture(resp: Response) {
-        resp.header("IG-Set-Authorization")?.takeIf { it.isNotBlank() }?.let { account.authorization = it }
+        // A website session must not pick up a mobile bearer from a later response.
+        if (account.sessionSurface != "web") {
+            resp.header("IG-Set-Authorization")?.takeIf { it.isNotBlank() }?.let { account.authorization = it }
+        }
         resp.header("X-IG-Set-WWW-Claim")?.takeIf { it.isNotBlank() }?.let { account.wwwClaim = it }
         resp.header("ig-set-x-mid")?.let { account.mid = it }
         for (c in resp.headers("Set-Cookie")) {
@@ -191,7 +212,7 @@ class InstagramApi(
             .commonHeaders().build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
-            return applyLogin(username, resp.code, resp.body?.string().orEmpty())
+            return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.APP)
         }
     }
 
@@ -214,7 +235,7 @@ class InstagramApi(
         val req = webLoginRequest("$webAjax", form.build(), csrf).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
-            return applyLogin(username, resp.code, resp.body?.string().orEmpty())
+            return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.WEB)
         }
     }
 
@@ -232,11 +253,19 @@ class InstagramApi(
         headers.forEach { (name, value) -> header(name, value) }
     }
 
-    private fun applyLogin(username: String, code: Int, body: String): LoginResult =
+    private fun applyLogin(
+        username: String,
+        code: Int,
+        body: String,
+        surface: InstagramLogin.SessionSurface,
+    ): LoginResult =
         when (val c = InstagramLogin.classify(code, body)) {
             is InstagramLogin.Classified.Success -> {
                 account.userId = c.userId
                 account.username = c.username.ifBlank { username }
+                account.sessionSurface = surface.name.lowercase()
+                // A website cookie must not be sent with a leftover mobile bearer.
+                if (surface == InstagramLogin.SessionSurface.WEB) account.authorization = null
                 Log.i(TAG, "logged in as ${account.username} (${account.userId})")
                 LoginResult.Success
             }
@@ -270,7 +299,7 @@ class InstagramApi(
             .commonHeaders().build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
-            return applyLogin(username, resp.code, resp.body?.string().orEmpty())
+            return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.APP)
         }
     }
 
@@ -292,7 +321,7 @@ class InstagramApi(
         val req = webLoginRequest("${webAjax}two_factor/", form.build(), csrf).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
-            return applyLogin(username, resp.code, resp.body?.string().orEmpty())
+            return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.WEB)
         }
     }
 
@@ -303,9 +332,10 @@ class InstagramApi(
     /** Search Instagram users by name or username for the compose picker. */
     fun searchUsers(query: String): List<IgUser> {
         val q = java.net.URLEncoder.encode(query.trim().removePrefix("@"), "UTF-8")
+        val transport = sessionTransport()
         val req = Request.Builder()
-            .url("$base/users/search/?q=$q&count=20&timezone_offset=0")
-            .get().commonHeaders().build()
+            .url("${transport.base}/users/search/?q=$q&count=20&timezone_offset=0")
+            .get().applyHeaders(transport.headers).build()
         return http.newCall(req).execute().use { resp ->
             capture(resp)
             val users = runCatching { JSONObject(resp.body?.string().orEmpty()).optJSONArray("users") }.getOrNull()
@@ -326,9 +356,10 @@ class InstagramApi(
     /** Resolve a username to its numeric user id (pk), or null if not found. */
     fun resolveUserId(username: String): String? {
         val handle = username.trim().removePrefix("@")
+        val transport = sessionTransport()
         val req = Request.Builder()
-            .url("$base/users/$handle/usernameinfo/")
-            .get().commonHeaders().build()
+            .url("${transport.base}/users/$handle/usernameinfo/")
+            .get().applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
@@ -342,21 +373,22 @@ class InstagramApi(
 
     /** Send the first message to a recipient by user id (creates the thread). */
     fun sendTextToUser(userId: String, text: String): NewThreadSend {
+        val transport = sessionTransport()
         val clientContext = UUID.randomUUID().toString()
         val form = FormBody.Builder()
             .add("action", "send_item")
             .add("recipient_users", "[[$userId]]")
             .add("client_context", clientContext)
             .add("mutation_token", clientContext)
-            .add("device_id", device.androidId)
+            .deviceIfApp(transport.surface)
             .add("text", text)
-        val req = Request.Builder().url("$base/direct_v2/threads/broadcast/text/").post(form.build())
-            .commonHeaders().build()
+        val req = Request.Builder().url("${transport.base}/direct_v2/threads/broadcast/text/").post(form.build())
+            .applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             if (json?.optString("status") != "ok") {
-                Log.w(TAG, "sendTextToUser failed code=${resp.code} body=${json?.toString()?.take(300)}")
+                Log.w(TAG, "sendTextToUser failed code=${resp.code} ${InstagramLogin.redactForLog(json?.toString().orEmpty())}")
                 return NewThreadSend(null, null)
             }
             val payload = json.optJSONObject("payload")
@@ -369,9 +401,10 @@ class InstagramApi(
 
     /** Get (or create) the DM thread with a single recipient [userId]; returns its thread_id. */
     fun threadIdForUser(userId: String): String? {
+        val transport = sessionTransport()
         val req = Request.Builder()
-            .url("$base/direct_v2/threads/get_by_participants/?recipient_users=[$userId]")
-            .get().commonHeaders().build()
+            .url("${transport.base}/direct_v2/threads/get_by_participants/?recipient_users=[$userId]")
+            .get().applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
@@ -400,20 +433,24 @@ class InstagramApi(
      */
     fun fetchInbox(folder: Int? = null): JSONObject? {
         val label = if (folder == null) "primary" else "folder$folder"
+        val transport = sessionTransport()
         val folderParam = folder?.let { "&folder=$it" }.orEmpty()
         val merged = JSONArray()
         var cursor: String? = null
         var pages = 0
+        val failure = InboxFailure()
 
         while (pages < MAX_INBOX_PAGES && merged.length() < MAX_INBOX_THREADS) {
             val page = pageSizes.firstNotNullOfOrNull { size ->
                 val c = cursor?.let { "&cursor=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
                 inboxRequest(
-                    "$base/direct_v2/inbox/?visual_message_return_type=unseen" +
+                    transport,
+                    "${transport.base}/direct_v2/inbox/?visual_message_return_type=unseen" +
                         "&thread_message_limit=10&persistentBadging=true&limit=$size$folderParam$c",
                     label,
                     // A failing page is the expected end of the walk, not an error.
                     quiet = true,
+                    failure = failure,
                 )?.optJSONObject("inbox")?.takeIf { it.optJSONArray("threads") != null }
             } ?: break
 
@@ -427,7 +464,7 @@ class InstagramApi(
         // A folder that is simply empty returns a valid first page with no threads; only a
         // first page that never succeeded means the listing is unreadable.
         if (pages == 0) {
-            Log.w(TAG, "inbox[$label]: unreadable — even a single-thread page failed")
+            Log.w(TAG, "inbox[$label]: unreadable — HTTP ${failure.code} ${failure.body}".trimEnd())
             return null
         }
         Log.i(TAG, "inbox[$label]: ${merged.length()} threads over $pages page(s)")
@@ -445,9 +482,10 @@ class InstagramApi(
      * all: it keeps already-known conversations receiving, though it can't discover new ones.
      */
     fun fetchThread(threadId: String): JSONObject? {
+        val transport = sessionTransport()
         val req = Request.Builder()
-            .url("$base/direct_v2/threads/$threadId/?visual_message_return_type=unseen&limit=20")
-            .get().commonHeaders().build()
+            .url("${transport.base}/direct_v2/threads/$threadId/?visual_message_return_type=unseen&limit=20")
+            .get().applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
@@ -456,27 +494,45 @@ class InstagramApi(
     }
 
     /** Message requests — threads from people the account hasn't accepted yet. */
-    fun fetchPendingInbox(): JSONObject? = inboxRequest(
-        "$base/direct_v2/pending_inbox/?visual_message_return_type=unseen&thread_message_limit=10&persistentBadging=true&limit=20",
-        "pending",
-    )
+    fun fetchPendingInbox(): JSONObject? {
+        val transport = sessionTransport()
+        return inboxRequest(
+            transport,
+            "${transport.base}/direct_v2/pending_inbox/?visual_message_return_type=unseen&thread_message_limit=10&persistentBadging=true&limit=20",
+            "pending",
+        )
+    }
+
+    /** Last inbox response that did not contain a thread list. Logged without tokens or message text. */
+    private class InboxFailure {
+        var code: Int = 0
+        var body: String = ""
+    }
 
     /**
      * One inbox GET. A failure here used to return null and say nothing, so a session Instagram
      * had quietly invalidated looked identical to an empty inbox — messages simply stopped
-     * arriving with no indication why. Report what came back instead.
+     * arriving with no indication why. Report the status and a redacted body instead.
      */
     private fun inboxRequest(
-        url: String, label: String, quiet: Boolean = false,
-        appId: String = InstagramDevice.APP_ID,
+        transport: InstagramLogin.DirectTransport,
+        url: String,
+        label: String,
+        quiet: Boolean = false,
+        failure: InboxFailure? = null,
     ): JSONObject? {
-        val req = Request.Builder().url(url).get().commonHeaders(appId).build()
+        val req = Request.Builder().url(url).get().applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val text = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(text) }.getOrNull()
-            if (!quiet && json?.optJSONObject("inbox")?.optJSONArray("threads") == null) {
-                Log.w(TAG, "inbox[$label] unusable: HTTP ${resp.code} ${text.take(300)}")
+            if (json?.optJSONObject("inbox")?.optJSONArray("threads") == null) {
+                val redacted = InstagramLogin.redactForLog(text)
+                failure?.let {
+                    it.code = resp.code
+                    it.body = redacted
+                }
+                if (!quiet) Log.w(TAG, "inbox[$label] unusable: HTTP ${resp.code} $redacted")
             }
             return json
         }
@@ -507,13 +563,14 @@ class InstagramApi(
         repliedToItemId: String? = null,
         repliedToClientContext: String? = null,
     ): String? {
+        val transport = sessionTransport()
         val clientContext = UUID.randomUUID().toString()
         val form = FormBody.Builder()
             .add("action", "send_item")
             .add("thread_ids", "[$threadId]")
             .add("client_context", clientContext)
             .add("mutation_token", clientContext)
-            .add("device_id", device.androidId)
+            .deviceIfApp(transport.surface)
             .add("text", text)
         // Thread as a swipe-to-reply: Instagram needs BOTH the quoted item's id and its
         // client_context, otherwise the message lands as a plain (unthreaded) message.
@@ -522,14 +579,14 @@ class InstagramApi(
             if (!repliedToClientContext.isNullOrBlank())
                 form.add("replied_to_client_context", repliedToClientContext)
         }
-        val req = Request.Builder().url("$base/direct_v2/threads/broadcast/text/").post(form.build())
-            .commonHeaders().build()
+        val req = Request.Builder().url("${transport.base}/direct_v2/threads/broadcast/text/").post(form.build())
+            .applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             val ok = json?.optString("status") == "ok"
             if (!ok) {
-                Log.w(TAG, "sendText failed code=${resp.code} body=${resp.let { json?.toString()?.take(300) }}")
+                Log.w(TAG, "sendText failed code=${resp.code} ${InstagramLogin.redactForLog(json?.toString().orEmpty())}")
                 return null
             }
             // payload.item_id identifies the message so the poll can dedup it.
@@ -550,6 +607,7 @@ class InstagramApi(
         repliedToItemId: String? = null,
         repliedToClientContext: String? = null,
     ): String? {
+        val transport = sessionTransport()
         val uploadId = System.currentTimeMillis().toString()
         val name = "${uploadId}_0_${kotlin.random.Random.nextLong(1_000_000_000L, 9_999_999_999L)}"
         val ruploadParams = JSONObject().apply {
@@ -560,9 +618,9 @@ class InstagramApi(
             put("image_compression", "{\"lib_name\":\"moz\",\"lib_version\":\"3.1.m\",\"quality\":\"80\"}")
         }.toString()
         val uploadReq = Request.Builder()
-            .url("https://i.instagram.com/rupload_igphoto/$name")
+            .url("${transport.origin}/rupload_igphoto/$name")
             .post(jpeg.toRequestBody("application/octet-stream".toMediaType()))
-            .commonHeaders()
+            .applyHeaders(transport.headers)
             .header("X-Instagram-Rupload-Params", ruploadParams)
             .header("X-Entity-Type", "image/jpeg")
             .header("Offset", "0")
@@ -584,7 +642,7 @@ class InstagramApi(
             .add("thread_ids", "[$threadId]")
             .add("client_context", clientContext)
             .add("mutation_token", clientContext)
-            .add("device_id", device.androidId)
+            .deviceIfApp(transport.surface)
             .add("upload_id", uploadId)
             .add("allow_full_aspect_ratio", "true")
         if (!repliedToItemId.isNullOrBlank()) {
@@ -593,8 +651,8 @@ class InstagramApi(
                 form.add("replied_to_client_context", repliedToClientContext)
         }
         val req = Request.Builder()
-            .url("$base/direct_v2/threads/broadcast/configure_photo/")
-            .post(form.build()).commonHeaders().build()
+            .url("${transport.base}/direct_v2/threads/broadcast/configure_photo/")
+            .post(form.build()).applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
@@ -611,6 +669,7 @@ class InstagramApi(
      * on ack.
      */
     fun reactToMessage(threadId: String, itemId: String, emoji: String, add: Boolean): Boolean {
+        val transport = sessionTransport()
         val clientContext = UUID.randomUUID().toString()
         val isHeart = emoji == "❤️" || emoji == "❤" || emoji == "♥"
         val form = FormBody.Builder()
@@ -618,7 +677,7 @@ class InstagramApi(
             .add("thread_ids", "[$threadId]")
             .add("client_context", clientContext)
             .add("mutation_token", clientContext)
-            .add("device_id", device.androidId)
+            .deviceIfApp(transport.surface)
             .add("item_type", "reaction")
             .add("reaction_type", if (isHeart) "like" else "emoji")
             .add("reaction_status", if (add) "created" else "deleted")
@@ -626,13 +685,13 @@ class InstagramApi(
             .add("item_id", itemId)
         if (!isHeart) form.add("emoji", emoji)
         val req = Request.Builder()
-            .url("$base/direct_v2/threads/broadcast/reaction/")
-            .post(form.build()).commonHeaders().build()
+            .url("${transport.base}/direct_v2/threads/broadcast/reaction/")
+            .post(form.build()).applyHeaders(transport.headers).build()
         http.newCall(req).execute().use { resp ->
             capture(resp)
             val body = resp.body?.string().orEmpty()
             val ok = runCatching { JSONObject(body).optString("status") == "ok" }.getOrDefault(false)
-            if (!ok) Log.w(TAG, "reaction failed code=${resp.code} body=${body.take(200)}")
+            if (!ok) Log.w(TAG, "reaction failed code=${resp.code} ${InstagramLogin.redactForLog(body)}")
             return ok
         }
     }
