@@ -106,16 +106,29 @@ class InstagramLoginTest {
         )
 
         val web = direct(InstagramLogin.SessionSurface.WEB, browser, app, "Bearer stale")
-        assertEquals(InstagramLogin.WEB_API_BASE, web.base)
-        assertEquals(InstagramLogin.WEB_ORIGIN, web.origin)
+        // direct_v2 is served on i.instagram.com. www.instagram.com/api/v1/direct_v2/ is the HTML 404.
+        assertEquals(InstagramLogin.APP_API_BASE, web.base)
+        assertEquals(InstagramLogin.APP_ORIGIN, web.origin)
+        val inbox = InstagramLogin.directUrl(
+            web.base,
+            "${InstagramLogin.PATH_INBOX}?visual_message_return_type=unseen&thread_message_limit=10&persistentBadging=true&limit=1",
+        )
+        val thread = InstagramLogin.directUrl(
+            web.base,
+            "${InstagramLogin.PATH_THREAD}1789/?visual_message_return_type=unseen&limit=20",
+        )
+        val send = InstagramLogin.directUrl(web.base, InstagramLogin.PATH_SEND_TEXT)
         assertEquals(
-            "https://www.instagram.com/api/v1/direct_v2/inbox/",
-            "${web.base}/direct_v2/inbox/",
+            "https://i.instagram.com/api/v1/direct_v2/inbox/?visual_message_return_type=unseen&thread_message_limit=10&persistentBadging=true&limit=1",
+            inbox,
         )
         assertEquals(
-            "https://www.instagram.com/api/v1/direct_v2/threads/broadcast/text/",
-            "${web.base}/direct_v2/threads/broadcast/text/",
+            "https://i.instagram.com/api/v1/direct_v2/threads/1789/?visual_message_return_type=unseen&limit=20",
+            thread,
         )
+        assertEquals("https://i.instagram.com/api/v1/direct_v2/threads/broadcast/text/", send)
+        assertFalse(inbox.startsWith("https://www.instagram.com/"))
+        assertFalse(send.startsWith("https://www.instagram.com/"))
         assertEquals(browser, web.headers["User-Agent"])
         assertEquals(InstagramDevice.WEB_APP_ID, web.headers["X-IG-App-ID"])
         assertEquals("csrf-cookie", web.headers["X-CSRFToken"])
@@ -131,6 +144,28 @@ class InstagramLoginTest {
         assertFalse(web.headers.containsKey("X-IG-Android-ID"))
         assertFalse(web.headers["User-Agent"]!!.startsWith("Instagram "))
         assertFalse(web.headers["User-Agent"]!!.contains(InstagramDevice.APP_VERSION))
+        assertEquals("XMLHttpRequest", web.headers["X-Requested-With"])
+
+        val inboxLog = InstagramLogin.debugRequestLine("GET", inbox, web.headers["Cookie"], 200)
+        assertEquals(
+            "GET i.instagram.com /api/v1/direct_v2/inbox/ cookies sessionid=true csrftoken=true ds_user_id=true status=200",
+            inboxLog,
+        )
+        assertFalse(inboxLog.contains("session-cookie"))
+        assertFalse(inboxLog.contains("csrf-cookie"))
+        val sendLog = InstagramLogin.debugRequestLine("POST", send, web.headers["Cookie"], 200)
+        assertEquals(
+            "POST i.instagram.com /api/v1/direct_v2/threads/broadcast/text/ cookies sessionid=true csrftoken=true ds_user_id=true status=200",
+            sendLog,
+        )
+        val threadLog = InstagramLogin.debugRequestLine("GET", thread, web.headers["Cookie"], 200)
+        assertTrue(threadLog.contains("GET i.instagram.com /api/v1/direct_v2/threads/1789/"))
+        assertFalse(threadLog.contains("1789?"))
+        val missing = InstagramLogin.debugRequestLine("GET", inbox, "csrftoken=only", 404)
+        assertTrue(missing.contains("sessionid=false"))
+        assertTrue(missing.contains("csrftoken=true"))
+        assertTrue(missing.contains("ds_user_id=false"))
+        assertFalse(missing.contains("only"))
 
         val mobile = direct(InstagramLogin.SessionSurface.APP, browser, app, "Bearer IGT:2:abc")
         assertEquals(InstagramLogin.APP_API_BASE, mobile.base)

@@ -139,8 +139,12 @@ object InstagramLogin {
     }
 
     /**
-     * Inbox and DM calls for [surface]. A web session is rejected on `i.instagram.com` when the
-     * request still presents the Android 454 app id and user agent (HTTP 400, error 4415001).
+     * Inbox and DM calls for [surface].
+     *
+     * `www.instagram.com/api/v1/direct_v2/` is not a route: with or without the session cookie it
+     * returns the website HTML 404 (`class="not-logged-in"`, title "Page Not Found"). The direct
+     * routes are on `i.instagram.com`. A website login still must not send the Android 454 identity
+     * there — browser user agent, web app id, CSRF, and the session cookies.
      */
     fun directTransport(
         surface: SessionSurface,
@@ -159,8 +163,8 @@ object InstagramLogin {
     ): DirectTransport = if (surface == SessionSurface.WEB) {
         DirectTransport(
             surface = surface,
-            base = WEB_API_BASE,
-            origin = WEB_ORIGIN,
+            base = APP_API_BASE,
+            origin = APP_ORIGIN,
             headers = webDirectHeaders(browserUserAgent, csrf, sessionId, userId, wwwClaim, mid, rur),
         )
     } else {
@@ -236,6 +240,33 @@ object InstagramLogin {
         if (!csrf.isNullOrBlank()) headers["Cookie"] = "csrftoken=$csrf; sessionid=${sessionId.orEmpty()}"
         return headers
     }
+
+    const val PATH_INBOX = "direct_v2/inbox/"
+    const val PATH_THREAD = "direct_v2/threads/"
+    const val PATH_SEND_TEXT = "direct_v2/threads/broadcast/text/"
+    const val PATH_PENDING_INBOX = "direct_v2/pending_inbox/"
+
+    /** Absolute direct URL. [pathAndQuery] is a path under `/api/v1/`, optionally with a query. */
+    fun directUrl(base: String, pathAndQuery: String): String = "$base/$pathAndQuery"
+
+    /**
+     * Debug log line: method, host, path, and whether each session cookie name is present.
+     * Cookie values, query strings, and message text are not included.
+     */
+    fun debugRequestLine(method: String, url: String, cookieHeader: String?, status: Int): String {
+        val uri = java.net.URI(url)
+        val flags = COOKIE_NAMES.joinToString(" ") { name -> "$name=${cookieHas(cookieHeader, name)}" }
+        return "$method ${uri.host} ${uri.path} cookies $flags status=$status"
+    }
+
+    fun cookieHas(header: String?, name: String): Boolean {
+        if (header.isNullOrBlank()) return false
+        return header.split(';').any { part ->
+            part.substringBefore('=').trim().equals(name, ignoreCase = true)
+        }
+    }
+
+    private val COOKIE_NAMES = listOf("sessionid", "csrftoken", "ds_user_id")
 
     fun webSessionCookie(csrf: String?, sessionId: String?, userId: String?, mid: String?, rur: String?): String =
         listOfNotNull(

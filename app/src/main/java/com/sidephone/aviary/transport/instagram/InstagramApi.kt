@@ -19,9 +19,9 @@ import java.util.concurrent.TimeUnit
  * captures the rotating auth headers Instagram hands back. Login uses the instagram.com website
  * with the device's browser user agent — the legacy `accounts/login/` endpoint answers every
  * Android app version with "out of date". A session from that website login is then used for
- * the inbox and sends on `www.instagram.com/api/v1` with the website app id. Presenting the
- * same cookie to `i.instagram.com` as Android 454 is rejected (HTTP 400, error 4415001).
- * A session that actually logged in through the private Android client still uses that client.
+ * the inbox and sends on `i.instagram.com/api/v1/direct_v2/` with the website app id and the
+ * session cookies. `www.instagram.com/api/v1/direct_v2/` is not a route and returns the website
+ * HTML 404. A session that logged in through the private Android client still uses that client.
  */
 class InstagramApi(
     private val device: InstagramDevice,
@@ -114,6 +114,23 @@ class InstagramApi(
     private fun signedBody(json: JSONObject) =
         FormBody.Builder().add("signed_body", "SIGNATURE.$json").build()
 
+    /** One Instagram call. Debug builds log host, path, cookie-name presence, and status. */
+    private fun execute(request: Request): Response {
+        val response = http.newCall(request).execute()
+        if (com.sidephone.aviary.BuildConfig.DEBUG) {
+            Log.d(
+                TAG,
+                InstagramLogin.debugRequestLine(
+                    request.method,
+                    request.url.toString(),
+                    request.header("Cookie"),
+                    response.code,
+                ),
+            )
+        }
+        return response
+    }
+
     // ---- login -------------------------------------------------------------
 
     /**
@@ -144,7 +161,7 @@ class InstagramApi(
         }
         val req = Request.Builder().url("$base/$endpoint").post(signedBody(body)).commonHeaders()
             .header("X-DEVICE-ID", device.deviceId).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             resp.body?.close()
             return InstagramLogin.encryptionKeyFromHeaders(
@@ -159,7 +176,7 @@ class InstagramApi(
         val req = Request.Builder().url(webLogin).get()
             .applyHeaders(InstagramLogin.webPageHeaders(device.browserUserAgent()))
             .build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             val cookies = resp.headers("Set-Cookie")
             val html = resp.body?.string().orEmpty()
             val page = InstagramLogin.parseWebLoginPage(html, cookies)
@@ -210,7 +227,7 @@ class InstagramApi(
         }
         val req = Request.Builder().url("$base/accounts/login/").post(signedBody(payload))
             .commonHeaders().build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.APP)
         }
@@ -233,7 +250,7 @@ class InstagramApi(
             form.add(name, InstagramLogin.sprinkleToken(csrf, webSprinkleVersion, webSprinkleRandomize))
         }
         val req = webLoginRequest("$webAjax", form.build(), csrf).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.WEB)
         }
@@ -297,7 +314,7 @@ class InstagramApi(
         }
         val req = Request.Builder().url("$base/accounts/two_factor_login/").post(signedBody(payload))
             .commonHeaders().build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.APP)
         }
@@ -319,7 +336,7 @@ class InstagramApi(
             form.add(name, InstagramLogin.sprinkleToken(csrf, webSprinkleVersion, webSprinkleRandomize))
         }
         val req = webLoginRequest("${webAjax}two_factor/", form.build(), csrf).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             return applyLogin(username, resp.code, resp.body?.string().orEmpty(), InstagramLogin.SessionSurface.WEB)
         }
@@ -336,7 +353,7 @@ class InstagramApi(
         val req = Request.Builder()
             .url("${transport.base}/users/search/?q=$q&count=20&timezone_offset=0")
             .get().applyHeaders(transport.headers).build()
-        return http.newCall(req).execute().use { resp ->
+        return execute(req).use { resp ->
             capture(resp)
             val users = runCatching { JSONObject(resp.body?.string().orEmpty()).optJSONArray("users") }.getOrNull()
                 ?: return emptyList()
@@ -360,7 +377,7 @@ class InstagramApi(
         val req = Request.Builder()
             .url("${transport.base}/users/$handle/usernameinfo/")
             .get().applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             if (json?.optString("status") != "ok") { Log.w(TAG, "resolveUserId failed code=${resp.code}"); return null }
@@ -382,9 +399,9 @@ class InstagramApi(
             .add("mutation_token", clientContext)
             .deviceIfApp(transport.surface)
             .add("text", text)
-        val req = Request.Builder().url("${transport.base}/direct_v2/threads/broadcast/text/").post(form.build())
+        val req = Request.Builder().url(InstagramLogin.directUrl(transport.base, InstagramLogin.PATH_SEND_TEXT)).post(form.build())
             .applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             if (json?.optString("status") != "ok") {
@@ -405,7 +422,7 @@ class InstagramApi(
         val req = Request.Builder()
             .url("${transport.base}/direct_v2/threads/get_by_participants/?recipient_users=[$userId]")
             .get().applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             return json?.optJSONObject("thread")?.optString("thread_id")?.ifBlank { null }
@@ -445,8 +462,11 @@ class InstagramApi(
                 val c = cursor?.let { "&cursor=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
                 inboxRequest(
                     transport,
-                    "${transport.base}/direct_v2/inbox/?visual_message_return_type=unseen" +
-                        "&thread_message_limit=10&persistentBadging=true&limit=$size$folderParam$c",
+                    InstagramLogin.directUrl(
+                        transport.base,
+                        "${InstagramLogin.PATH_INBOX}?visual_message_return_type=unseen" +
+                            "&thread_message_limit=10&persistentBadging=true&limit=$size$folderParam$c",
+                    ),
                     label,
                     // A failing page is the expected end of the walk, not an error.
                     quiet = true,
@@ -484,9 +504,12 @@ class InstagramApi(
     fun fetchThread(threadId: String): JSONObject? {
         val transport = sessionTransport()
         val req = Request.Builder()
-            .url("${transport.base}/direct_v2/threads/$threadId/?visual_message_return_type=unseen&limit=20")
+            .url(InstagramLogin.directUrl(
+                transport.base,
+                "${InstagramLogin.PATH_THREAD}$threadId/?visual_message_return_type=unseen&limit=20",
+            ))
             .get().applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             return json?.optJSONObject("thread")
@@ -498,7 +521,10 @@ class InstagramApi(
         val transport = sessionTransport()
         return inboxRequest(
             transport,
-            "${transport.base}/direct_v2/pending_inbox/?visual_message_return_type=unseen&thread_message_limit=10&persistentBadging=true&limit=20",
+            InstagramLogin.directUrl(
+                transport.base,
+                "${InstagramLogin.PATH_PENDING_INBOX}?visual_message_return_type=unseen&thread_message_limit=10&persistentBadging=true&limit=20",
+            ),
             "pending",
         )
     }
@@ -522,7 +548,7 @@ class InstagramApi(
         failure: InboxFailure? = null,
     ): JSONObject? {
         val req = Request.Builder().url(url).get().applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val text = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(text) }.getOrNull()
@@ -579,9 +605,10 @@ class InstagramApi(
             if (!repliedToClientContext.isNullOrBlank())
                 form.add("replied_to_client_context", repliedToClientContext)
         }
-        val req = Request.Builder().url("${transport.base}/direct_v2/threads/broadcast/text/").post(form.build())
+        val req = Request.Builder().url(InstagramLogin.directUrl(transport.base, InstagramLogin.PATH_SEND_TEXT))
+            .post(form.build())
             .applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             val ok = json?.optString("status") == "ok"
@@ -628,7 +655,7 @@ class InstagramApi(
             .header("X-Entity-Length", jpeg.size.toString())
             .header("X_FB_PHOTO_WATERFALL_ID", UUID.randomUUID().toString())
             .build()
-        http.newCall(uploadReq).execute().use { resp ->
+        execute(uploadReq).use { resp ->
             capture(resp)
             val ok = runCatching {
                 JSONObject(resp.body?.string().orEmpty()).optString("status") == "ok"
@@ -653,7 +680,7 @@ class InstagramApi(
         val req = Request.Builder()
             .url("${transport.base}/direct_v2/threads/broadcast/configure_photo/")
             .post(form.build()).applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             if (json?.optString("status") != "ok") {
@@ -687,7 +714,7 @@ class InstagramApi(
         val req = Request.Builder()
             .url("${transport.base}/direct_v2/threads/broadcast/reaction/")
             .post(form.build()).applyHeaders(transport.headers).build()
-        http.newCall(req).execute().use { resp ->
+        execute(req).use { resp ->
             capture(resp)
             val body = resp.body?.string().orEmpty()
             val ok = runCatching { JSONObject(body).optString("status") == "ok" }.getOrDefault(false)
