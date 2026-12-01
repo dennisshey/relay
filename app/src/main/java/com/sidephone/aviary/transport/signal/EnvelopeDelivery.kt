@@ -38,6 +38,9 @@ internal fun envelopeFate(
 /** 200 deletes the server copy. 500 keeps it for redelivery. */
 internal fun websocketStatus(fate: EnvelopeFate): Int = if (fate == EnvelopeFate.ACK) 200 else 500
 
+/** An acknowledged envelope will not be delivered again, so its saved plaintext has to go. */
+internal fun dropSavedPlaintext(fate: EnvelopeFate): Boolean = fate == EnvelopeFate.ACK
+
 /**
  * Stable id for counting redeliveries. Prefers the server guid. The fallback is a hash of the
  * ciphertext, so the key never contains message text.

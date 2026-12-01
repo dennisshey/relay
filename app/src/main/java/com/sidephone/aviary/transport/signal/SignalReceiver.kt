@@ -304,7 +304,12 @@ class SignalReceiver(
                 0
             }
             val fate = envelopeFate(failed, duplicate, attempts, savedPlaintext)
-            if (fate == EnvelopeFate.RETRY) {
+            if (dropSavedPlaintext(fate)) {
+                // Includes the attempt that gives up. Otherwise the decrypted body stays in prefs
+                // after the server has deleted the envelope.
+                store.clearPendingPlaintext(key)
+                pniStore?.clearPendingPlaintext(key)
+            } else {
                 Log.i(TAG, "envelope retained for redelivery attempt=$attempts")
             }
             ackRequest(ws, requestId, websocketStatus(fate))

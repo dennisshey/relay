@@ -190,11 +190,11 @@ class AviaryProtocolStore(
         address: SignalProtocolAddress,
         identityKey: IdentityKey,
         direction: IdentityKeyStore.Direction,
-    ): Boolean {
-        // A changed key used to fail SessionBuilder on every retry, because the new key was
-        // never stored. Accept it and let [saveIdentity] record the safety-number warning.
-        return true
-    }
+    ): Boolean = trustedFor(
+        direction == IdentityKeyStore.Direction.SENDING,
+        getIdentity(address)?.serialize(),
+        identityKey.serialize(),
+    )
 
     override fun saveIdentity(
         address: SignalProtocolAddress,
@@ -324,5 +324,16 @@ class AviaryProtocolStore(
         private const val SENDERKEY = "senderkey."
         private const val META = META_PREFIX
         private const val PNI_PREFIX = "pni."
+
+        /**
+         * Sending trust used by [isTrustedIdentity]. A changed key is not trusted, so
+         * SessionBuilder throws once; the sender saves it and builds the session again.
+         * Receiving stays trusted so an incoming message is not dropped on the same change.
+         * No stored key is trusted (first use).
+         */
+        internal fun trustedFor(sending: Boolean, stored: ByteArray?, presented: ByteArray): Boolean {
+            if (!sending) return true
+            return stored == null || stored.contentEquals(presented)
+        }
     }
 }

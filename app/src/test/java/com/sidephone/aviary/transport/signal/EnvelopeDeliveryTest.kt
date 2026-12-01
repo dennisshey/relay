@@ -3,6 +3,7 @@ package com.sidephone.aviary.transport.signal
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EnvelopeDeliveryTest {
@@ -35,6 +36,14 @@ class EnvelopeDeliveryTest {
             EnvelopeFate.ACK,
             envelopeFate(failed = true, duplicate = true, attempts = 1, savedPlaintext = false),
         )
+    }
+
+    @Test fun acknowledgingDropsSavedPlaintextIncludingTheGiveUpAttempt() {
+        val giveUp = envelopeFate(failed = true, duplicate = false, attempts = MAX_ENVELOPE_ATTEMPTS, savedPlaintext = true)
+        assertEquals(EnvelopeFate.ACK, giveUp)
+        assertTrue(dropSavedPlaintext(giveUp))
+        assertFalse(dropSavedPlaintext(EnvelopeFate.RETRY))
+        assertTrue(dropSavedPlaintext(envelopeFate(failed = false, duplicate = false, attempts = 1, savedPlaintext = true)))
     }
 
     @Test fun redeliveryKeyUsesTheServerGuidAndNotTheCiphertext() {
