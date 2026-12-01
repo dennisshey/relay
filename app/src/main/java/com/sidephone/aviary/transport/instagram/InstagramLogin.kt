@@ -139,12 +139,19 @@ object InstagramLogin {
     }
 
     /**
-     * Inbox and DM calls for [surface]. A web session is rejected on `i.instagram.com` when the
-     * request still presents the Android 454 app id and user agent (HTTP 400, error 4415001).
+     * Inbox and DM calls for [surface].
+     *
+     * `www.instagram.com/api/v1/direct_v2/` is not a route: with or without the session cookie it
+     * returns the website HTML 404 (`class="not-logged-in"`, title "Page Not Found"). The direct
+     * routes are on `i.instagram.com`. That host answers a cookie-only call with HTTP 400
+     * `error_code` 4415001 (`Prompt has contribution`) and nothing else — no prompt URL. The same
+     * call with an `IGT:2` bearer built from `ds_user_id` and `sessionid` is accepted and, for a
+     * bad session, returns `login_required`. That bearer is tied to the Android app identity, so
+     * direct calls send the Instagram Android user agent and app id. The browser identity is only
+     * for the website login.
      */
     fun directTransport(
         surface: SessionSurface,
-        browserUserAgent: String,
         appUserAgent: String,
         csrf: String?,
         sessionId: String?,
@@ -159,9 +166,11 @@ object InstagramLogin {
     ): DirectTransport = if (surface == SessionSurface.WEB) {
         DirectTransport(
             surface = surface,
-            base = WEB_API_BASE,
-            origin = WEB_ORIGIN,
-            headers = webDirectHeaders(browserUserAgent, csrf, sessionId, userId, wwwClaim, mid, rur),
+            base = APP_API_BASE,
+            origin = APP_ORIGIN,
+            headers = bearerDirectHeaders(
+                appUserAgent, csrf, sessionId, userId, mid, rur, androidId, deviceId,
+            ),
         )
     } else {
         DirectTransport(
@@ -175,26 +184,44 @@ object InstagramLogin {
         )
     }
 
-    /** Headers for www.instagram.com direct calls. Browser identity, not the Android app. */
-    fun webDirectHeaders(
-        userAgent: String,
+    /**
+     * Private-API session header for a website cookie. `direct_v2` returns 4415001 until this is
+     * present. Instagram ties it to the Android app user agent, not the browser one.
+     */
+    fun webSessionAuthorization(userId: String?, sessionId: String?): String? {
+        if (userId.isNullOrBlank() || sessionId.isNullOrBlank()) return null
+        val json = JSONObject()
+            .put("ds_user_id", userId)
+            .put("sessionid", sessionId)
+            .toString()
+        val encoded = Base64.getEncoder().encodeToString(json.toByteArray(Charsets.UTF_8))
+        return "Bearer IGT:2:$encoded"
+    }
+
+    /**
+     * Direct calls after a website login. The bearer and the Android app identity travel together.
+     * No browser user agent, and no web-only headers (`X-ASBD-ID`, `X-Web-Device-Id`, `X-IG-WWW-Claim`).
+     */
+    fun bearerDirectHeaders(
+        appUserAgent: String,
         csrf: String?,
         sessionId: String?,
         userId: String?,
-        wwwClaim: String?,
         mid: String?,
         rur: String?,
+        androidId: String,
+        deviceId: String,
     ): Map<String, String> {
         val headers = linkedMapOf(
-            "User-Agent" to userAgent,
+            "User-Agent" to appUserAgent,
             "Accept" to "*/*",
-            "X-IG-App-ID" to InstagramDevice.WEB_APP_ID,
-            "X-Requested-With" to "XMLHttpRequest",
-            "Referer" to WEB_DIRECT_REFERER,
-            "Origin" to WEB_ORIGIN,
-            "X-IG-WWW-Claim" to (wwwClaim?.takeIf { it.isNotBlank() } ?: "0"),
+            "X-IG-App-ID" to InstagramDevice.APP_ID,
+            "X-IG-Device-ID" to deviceId,
+            "X-IG-Android-ID" to androidId,
         )
+        if (!mid.isNullOrBlank()) headers["X-Mid"] = mid
         if (!csrf.isNullOrBlank()) headers["X-CSRFToken"] = csrf
+        webSessionAuthorization(userId, sessionId)?.let { headers["Authorization"] = it }
         val cookie = webSessionCookie(csrf, sessionId, userId, mid, rur)
         if (cookie.isNotEmpty()) headers["Cookie"] = cookie
         return headers
@@ -236,6 +263,33 @@ object InstagramLogin {
         if (!csrf.isNullOrBlank()) headers["Cookie"] = "csrftoken=$csrf; sessionid=${sessionId.orEmpty()}"
         return headers
     }
+
+    const val PATH_INBOX = "direct_v2/inbox/"
+    const val PATH_THREAD = "direct_v2/threads/"
+    const val PATH_SEND_TEXT = "direct_v2/threads/broadcast/text/"
+    const val PATH_PENDING_INBOX = "direct_v2/pending_inbox/"
+
+    /** Absolute direct URL. [pathAndQuery] is a path under `/api/v1/`, optionally with a query. */
+    fun directUrl(base: String, pathAndQuery: String): String = "$base/$pathAndQuery"
+
+    /**
+     * Debug log line: method, host, path, and whether each session cookie name is present.
+     * Cookie values, query strings, and message text are not included.
+     */
+    fun debugRequestLine(method: String, url: String, cookieHeader: String?, status: Int): String {
+        val uri = java.net.URI(url)
+        val flags = COOKIE_NAMES.joinToString(" ") { name -> "$name=${cookieHas(cookieHeader, name)}" }
+        return "$method ${uri.host} ${uri.path} cookies $flags status=$status"
+    }
+
+    fun cookieHas(header: String?, name: String): Boolean {
+        if (header.isNullOrBlank()) return false
+        return header.split(';').any { part ->
+            part.substringBefore('=').trim().equals(name, ignoreCase = true)
+        }
+    }
+
+    private val COOKIE_NAMES = listOf("sessionid", "csrftoken", "ds_user_id")
 
     fun webSessionCookie(csrf: String?, sessionId: String?, userId: String?, mid: String?, rur: String?): String =
         listOfNotNull(
