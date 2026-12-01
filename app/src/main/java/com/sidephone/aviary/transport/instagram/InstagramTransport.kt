@@ -157,18 +157,19 @@ class InstagramTransport(
             runCatching { repo.deleteOrphanOptimisticDuplicates(ID) }
                 .onFailure { Log.w(TAG, "dup cleanup", it) }
             while (isActive) {
-                // A second start while this loop is inside pollOnce must not issue more requests.
-                if (!pollGate.tryEnter()) break
-                val outcome = try {
-                    runCatching { pollOnce() }.getOrElse {
-                        Log.w(TAG, "inbox sync", it)
-                        InstagramPoll.afterInbox(0, "", emptyList(), failureStreak, Math.random())
-                    }
-                } finally {
-                    pollGate.leave()
+                val fetched = try {
+                    pollOnce()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "inbox sync", t)
+                    InstagramPoll.afterInbox(0, "", emptyList(), failureStreak, Math.random())
                 }
-                failureStreak = outcome.nextFailureCount
-                val wait = outcome.delayMs ?: if (app?.isForeground == true) 12_000L else 30_000L
+                // A poll already inside the gate made no calls. Wait, then try again.
+                if (fetched == null) {
+                    delay(InstagramPoll.INITIAL_BACKOFF_MS)
+                    continue
+                }
+                failureStreak = fetched.nextFailureCount
+                val wait = fetched.delayMs ?: if (app?.isForeground == true) 12_000L else 30_000L
                 delay(wait)
             }
         }
@@ -185,28 +186,28 @@ class InstagramTransport(
      * Primary inbox, then General and pending when that call is 2xx. A 4xx or 429 does not make
      * those two calls and does not fetch each known thread. All of this stays inside the poll gate.
      */
-    private suspend fun pollOnce(): InstagramPoll.Outcome {
-        val primary = api.fetchInbox()
-        val threads = primary.json?.optJSONObject("inbox")?.optJSONArray("threads")
-        val ids = threadIds(threads)
-        val outcome = InstagramPoll.afterInbox(
-            httpStatus = primary.httpStatus,
-            body = primary.body,
-            threadIdsInListing = ids,
-            consecutiveFailures = failureStreak,
-            randomUnit = Math.random(),
-        )
-        if (primary.httpStatus !in 200..299) return outcome
-        syncListedThreads(threads, outcome.threadIds, InboxCategory.PRIMARY)
-        val general = api.fetchInbox(folder = 1)
-        if (general.httpStatus in 200..299) {
-            val generalThreads = general.json?.optJSONObject("inbox")?.optJSONArray("threads")
-            syncListedThreads(generalThreads, InstagramPoll.threadIdsForCycle(general.httpStatus, threadIds(generalThreads)), InboxCategory.PRIMARY)
+    private suspend fun pollOnce(): InstagramPoll.Outcome? {
+        val fetched = InstagramPoll.pollOnce(api, pollGate, failureStreak, Math.random()) ?: return null
+        val primaryThreads = fetched.primary.json?.optJSONObject("inbox")?.optJSONArray("threads")
+        if (fetched.primary.httpStatus in 200..299) {
+            syncListedThreads(primaryThreads, fetched.outcome.threadIds, InboxCategory.PRIMARY)
+            val general = fetched.general
+            if (general != null && general.httpStatus in 200..299) {
+                val generalThreads = general.json?.optJSONObject("inbox")?.optJSONArray("threads")
+                syncListedThreads(
+                    generalThreads,
+                    InstagramPoll.threadIdsForCycle(general.httpStatus, threadIds(generalThreads)),
+                    InboxCategory.PRIMARY,
+                )
+            }
+            val pendingThreads = fetched.pending?.optJSONObject("inbox")?.optJSONArray("threads")
+            syncListedThreads(
+                pendingThreads,
+                InstagramPoll.threadIdsForCycle(200, threadIds(pendingThreads)),
+                InboxCategory.SECONDARY,
+            )
         }
-        val pending = api.fetchPendingInbox()
-        val pendingThreads = pending?.optJSONObject("inbox")?.optJSONArray("threads")
-        syncListedThreads(pendingThreads, InstagramPoll.threadIdsForCycle(200, threadIds(pendingThreads)), InboxCategory.SECONDARY)
-        return outcome
+        return fetched.outcome
     }
 
     private fun threadIds(threads: org.json.JSONArray?): List<String> {
