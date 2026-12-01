@@ -83,6 +83,18 @@ class SignalTransport(
         AviaryProtocolStore(context, account.identity(SignalAccount.KIND_ACI)!!, account.aciRegistrationId)
     }
 
+    /** Phone-number identity sessions. Separate prekey namespace from [store]. */
+    @Volatile private var pniStoreCache: AviaryProtocolStore? = null
+
+    private fun pniStore(): AviaryProtocolStore? {
+        pniStoreCache?.let { return it }
+        val identity = account.identity(SignalAccount.KIND_PNI) ?: return null
+        val registrationId = account.pniRegistrationId
+        if (registrationId < 0) return null
+        return AviaryProtocolStore(context, identity, registrationId, keyPrefix = "pni.")
+            .also { pniStoreCache = it }
+    }
+
     private val noChallenge = MutableStateFlow<String?>(null)
     internal val verificationChallenge: StateFlow<String?>
         get() = if (account.isRegistered) store.challenge.state else noChallenge
@@ -129,7 +141,9 @@ class SignalTransport(
     @Synchronized
     fun startReceiving() {
         if (!account.isRegistered || receiver != null) return
-        receiver = SignalReceiver(context, account, repo, scope, contactNames, avatarStore, mediaStore, store) { connected ->
+        receiver = SignalReceiver(
+            context, account, repo, scope, contactNames, avatarStore, mediaStore, store, pniStore(),
+        ) { connected ->
             _status.value = if (connected) {
                 TransportStatus.Ready
             } else {
@@ -595,6 +609,7 @@ class SignalTransport(
     ) = withContext(Dispatchers.IO) {
         // Re-link starts clean: drop the old receive socket and any stale key state.
         stopReceiving()
+        pniStoreCache = null
         val aciIdentity = IdentityKeys.identityFrom(aciPublic, aciPrivate)
         // PNI identity is required by the modern link flow; fall back to ACI's shape
         // only if the primary didn't send one (older accounts).
@@ -629,15 +644,19 @@ class SignalTransport(
             storeIdentity(SignalAccount.KIND_PNI, pniIdentity)
         }
 
-        // Persist the ACI pre-keys (with private halves) so the receive loop can
-        // decrypt PreKeySignalMessages that consume the keys we just uploaded.
+        // Persist both identities' prekeys (private halves included). A device linked
+        // before the PNI store existed uploaded PNI keys it can never decrypt; new links
+        // keep them, and the receive loop marks that upload as already done.
         AviaryProtocolStore(context, aciIdentity, aciKeys.registrationId).apply {
             clear() // drop any prior link's stale sessions/keys
-            storeSignedPreKey(aciKeys.signedPreKey.id, aciKeys.signedPreKey)
-            storeKyberPreKey(aciKeys.lastResortKyberPreKey.id, aciKeys.lastResortKyberPreKey)
-            aciKeys.oneTimePreKeys.forEach { storePreKey(it.id, it) }
-            aciKeys.oneTimeKyberPreKeys.forEach { storeKyberPreKey(it.id, it) }
+            commitIdentityMaterial(aciKeys)
         }
+        val pniPersisted = AviaryProtocolStore(
+            context, pniIdentity, pniKeys.registrationId, keyPrefix = "pni.",
+        )
+        pniPersisted.commitIdentityMaterial(pniKeys)
+        pniPersisted.putMeta("repair.uploaded", "1")
+        pniStoreCache = pniPersisted
 
         // One-time prekey upload. The endpoint's ?identity= expects the literal
         // "aci"/"pni", NOT the UUID — passing the UUID makes the upload silently

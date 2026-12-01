@@ -1,6 +1,8 @@
 package com.sidephone.aviary.transport.signal
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Minimal protobuf wire-format reader/writer — just enough for Signal's tiny
@@ -9,7 +11,12 @@ import java.io.ByteArrayOutputStream
  */
 object MiniProto {
 
-    data class Field(val number: Int, val varint: Long? = null, val bytes: ByteArray? = null)
+    data class Field(
+        val number: Int,
+        val varint: Long? = null,
+        val bytes: ByteArray? = null,
+        val fixed64: Long? = null,
+    )
 
     fun parse(data: ByteArray): List<Field> {
         val fields = mutableListOf<Field>()
@@ -29,13 +36,26 @@ object MiniProto {
             val number = (tag ushr 3).toInt()
             when ((tag and 7).toInt()) {
                 0 -> fields += Field(number, varint = varint())
-                1 -> { i += 8 }
+                1 -> {
+                    // fixed64, little-endian. AttachmentPointer.cdnId is this, not a varint;
+                    // skipping it made legacy attachment ids unreadable.
+                    if (i + 8 > data.size) return fields
+                    val value = ByteBuffer.wrap(data, i, 8).order(ByteOrder.LITTLE_ENDIAN).long
+                    i += 8
+                    fields += Field(number, fixed64 = value)
+                }
                 2 -> {
                     val len = varint().toInt()
+                    if (i > data.size || len < 0 || len > data.size - i) return fields
                     fields += Field(number, bytes = data.copyOfRange(i, i + len))
                     i += len
                 }
-                5 -> { i += 4 }
+                5 -> {
+                    if (i + 4 > data.size) return fields
+                    val value = ByteBuffer.wrap(data, i, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                    i += 4
+                    fields += Field(number, fixed64 = value)
+                }
                 else -> return fields // unknown wire type; stop rather than misparse
             }
         }
@@ -50,6 +70,10 @@ object MiniProto {
 
     fun varintField(fields: List<Field>, number: Int): Long? =
         fields.find { it.number == number }?.varint
+
+    /** fixed64 if the sender used one (AttachmentPointer.cdnId), otherwise a varint. */
+    fun uint64Field(fields: List<Field>, number: Int): Long? =
+        fields.find { it.number == number }?.let { it.fixed64 ?: it.varint }
 
     class Writer {
         private val out = ByteArrayOutputStream()

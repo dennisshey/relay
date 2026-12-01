@@ -84,7 +84,24 @@ class SignalApi(
 
     /** Uploads the batch of one-time prekeys for one identity after linking. */
     fun uploadOneTimeKeys(authToken: String, identity: String, keys: IdentityKeys) {
+        putKeys(authToken, identity, keys, repeatedUse = false)
+    }
+
+    /**
+     * Uploads the signed EC prekey, Kyber last-resort, and one-time prekeys.
+     * A non-empty one-time list replaces that device's one-time prekeys, which
+     * drops any whose private half was never stored.
+     */
+    fun uploadIdentityKeys(authToken: String, identity: String, keys: IdentityKeys) {
+        putKeys(authToken, identity, keys, repeatedUse = true)
+    }
+
+    private fun putKeys(authToken: String, identity: String, keys: IdentityKeys, repeatedUse: Boolean) {
         val body = JSONObject().apply {
+            if (repeatedUse) {
+                put("signedPreKey", signedPreKeyJson(keys.signedPreKeyUpload()))
+                put("pqLastResortPreKey", signedPreKeyJson(keys.lastResortKyberUpload()))
+            }
             put("preKeys", JSONArray().apply {
                 keys.oneTimePreKeys.forEach { pk ->
                     put(JSONObject().apply {
