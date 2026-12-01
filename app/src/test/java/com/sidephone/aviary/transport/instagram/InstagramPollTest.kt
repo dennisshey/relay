@@ -31,12 +31,7 @@ class InstagramPollTest {
         assertFalse(outcome.threadIds.isNotEmpty())
         assertEquals(1, outcome.inboxGets)
         assertEquals(30_000L, outcome.delayMs)
-        val counts = InstagramPoll.requestCounts(400, known)
-        assertEquals(1, counts.inboxGets)
-        assertEquals(0, counts.threadGets)
-        assertEquals(0, InstagramPoll.requestCounts(400, known + known).threadGets)
-        assertEquals(3, InstagramPoll.requestCounts(200, known).inboxGets)
-        assertEquals(0, InstagramPoll.requestCounts(200, known).threadGets)
+        assertTrue(outcome.threadIds.isEmpty())
     }
 
     @Test fun clientErrorDoesNotFanOutAndBacksOff() {
@@ -44,11 +39,10 @@ class InstagramPollTest {
         assertTrue(first.threadIds.isEmpty())
         assertEquals(30_000L, first.delayMs)
         assertEquals(1, first.nextFailureCount)
-        assertEquals(InstagramPoll.requestCounts(400, known), InstagramPoll.PollCounts(1, 0))
 
         val second = InstagramPoll.afterInbox(429, """{"status":"fail"}""", known, 1, 1.0)
         assertEquals(60_000L, second.delayMs)
-        assertEquals(0, InstagramPoll.requestCounts(429, known).threadGets)
+        assertTrue(second.threadIds.isEmpty())
 
         val capped = InstagramPoll.afterInbox(400, "{}", known, 10, 1.0)
         assertEquals(InstagramPoll.MAX_BACKOFF_MS, capped.delayMs)
@@ -65,9 +59,42 @@ class InstagramPollTest {
         assertEquals(0, outcome.nextFailureCount)
         assertEquals(null, outcome.delayMs)
         assertEquals(3, outcome.inboxGets)
-        assertEquals(3, InstagramPoll.requestCounts(200, ids).inboxGets)
-        assertEquals(0, InstagramPoll.requestCounts(200, ids).threadGets)
         assertEquals(3, InstagramPoll.threadIdsForCycle(200, ids + ids).size)
+    }
+
+    @Test fun pollOnceHitsTheFakeApiThreeTimesOnSuccessAndOnceOnClientError() {
+        val ok = FakeInstagramApi(200)
+        val success = InstagramPoll.pollOnce(ok, InstagramPoll.PollGate(), 0, 1.0)
+        assertEquals(listOf("inbox:primary", "inbox:1", "pending"), ok.calls)
+        assertEquals(3, ok.calls.size)
+        assertEquals(3, success!!.outcome.inboxGets)
+
+        val denied = FakeInstagramApi(400)
+        val failure = InstagramPoll.pollOnce(denied, InstagramPoll.PollGate(), 0, 1.0)
+        assertEquals(listOf("inbox:primary"), denied.calls)
+        assertEquals(1, denied.calls.size)
+        assertEquals(1, failure!!.outcome.inboxGets)
+        assertTrue(failure.general == null)
+        assertTrue(failure.pending == null)
+    }
+
+    @Test fun anOverlappingPollOnceMakesNoCalls() {
+        val gate = InstagramPoll.PollGate()
+        val api = FakeInstagramApi(200)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        api.block = {
+            entered.countDown()
+            release.await()
+        }
+        val running = Thread { InstagramPoll.pollOnce(api, gate, 0, 1.0) }
+        running.start()
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(null, InstagramPoll.pollOnce(api, gate, 0, 1.0))
+        assertEquals(listOf("inbox:primary"), api.calls)
+        release.countDown()
+        running.join(5000)
+        assertEquals(listOf("inbox:primary", "inbox:1", "pending"), api.calls)
     }
 
     @Test fun anInFlightPollIsNotStartedTwice() {
@@ -76,5 +103,30 @@ class InstagramPollTest {
         assertFalse(gate.tryEnter())
         gate.leave()
         assertTrue(gate.tryEnter())
+    }
+
+    private class FakeInstagramApi(private val status: Int) : InstagramPoll.InboxSource {
+        val calls = mutableListOf<String>()
+        var block: (() -> Unit)? = null
+
+        override fun fetchInbox(folder: Int?): InstagramApi.InboxPage {
+            calls += if (folder == null) "inbox:primary" else "inbox:$folder"
+            block?.let {
+                block = null
+                it()
+            }
+            val threads = org.json.JSONArray().put(org.json.JSONObject().put("thread_id", "a"))
+            val json = org.json.JSONObject().put("status", "ok")
+                .put("inbox", org.json.JSONObject().put("threads", threads))
+            val body = if (status in 200..299) json.toString()
+            else """{"message":"useragent mismatch","status":"fail","status_code":"$status"}"""
+            return InstagramApi.InboxPage(status, body, if (status in 200..299) json else org.json.JSONObject(body))
+        }
+
+        override fun fetchPendingInbox(): org.json.JSONObject {
+            calls += "pending"
+            return org.json.JSONObject()
+                .put("inbox", org.json.JSONObject().put("threads", org.json.JSONArray()))
+        }
     }
 }

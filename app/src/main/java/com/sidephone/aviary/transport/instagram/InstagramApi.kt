@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit
 class InstagramApi(
     private val device: InstagramDevice,
     private val account: InstagramAccount,
-) {
+) : InstagramPoll.InboxSource {
     private val http = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -453,7 +453,7 @@ class InstagramApi(
     /** One inbox GET. A 4xx is returned as-is so the poll can stop instead of trying more URLs. */
     data class InboxPage(val httpStatus: Int, val body: String, val json: JSONObject?)
 
-    fun fetchInbox(folder: Int? = null): InboxPage {
+    override fun fetchInbox(folder: Int?): InboxPage {
         val label = if (folder == null) "primary" else "folder$folder"
         val transport = sessionTransport()
         val folderParam = folder?.let { "&folder=$it" }.orEmpty()
@@ -488,7 +488,7 @@ class InstagramApi(
     }
 
     /** Message requests — threads from people the account hasn't accepted yet. */
-    fun fetchPendingInbox(): JSONObject? {
+    override fun fetchPendingInbox(): JSONObject? {
         val transport = sessionTransport()
         return inboxRequest(
             transport,

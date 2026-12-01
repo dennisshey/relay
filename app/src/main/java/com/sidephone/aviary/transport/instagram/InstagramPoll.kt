@@ -18,16 +18,44 @@ object InstagramPoll {
         val nextFailureCount: Int,
     )
 
-    data class PollCounts(val inboxGets: Int, val threadGets: Int)
+    /** Inbox listing calls a poll makes. [InstagramApi] is the production implementation. */
+    interface InboxSource {
+        fun fetchInbox(folder: Int? = null): InstagramApi.InboxPage
+        fun fetchPendingInbox(): JSONObject?
+    }
+
+    data class PollFetch(
+        val outcome: Outcome,
+        val primary: InstagramApi.InboxPage,
+        val general: InstagramApi.InboxPage? = null,
+        val pending: JSONObject? = null,
+    )
 
     /**
-     * A successful primary listing is followed by the General folder and the pending inbox: 3 GETs.
-     * A 4xx or 429 stops after the primary GET. Thread ids from the body are not extra requests.
+     * One poll. Holds [gate] for the whole sequence so a second call makes no requests.
+     * Primary 2xx continues with General and pending. Primary 4xx or 429 stops after that one GET.
      */
-    fun requestCounts(inboxStatus: Int, threadIdsInListing: List<String>): PollCounts {
-        val inboxGets = if (inboxStatus in 200..299) 3 else 1
-        val threadGets = if (inboxStatus in 200..299) 0 else threadIdsForCycle(inboxStatus, threadIdsInListing).size
-        return PollCounts(inboxGets = inboxGets, threadGets = threadGets)
+    fun pollOnce(
+        source: InboxSource,
+        gate: PollGate,
+        consecutiveFailures: Int,
+        randomUnit: Double,
+    ): PollFetch? {
+        if (!gate.tryEnter()) return null
+        try {
+            val primary = source.fetchInbox(null)
+            val threads = primary.json?.optJSONObject("inbox")?.optJSONArray("threads")
+            val ids = if (threads == null) emptyList() else (0 until threads.length()).mapNotNull { i ->
+                threads.optJSONObject(i)?.optString("thread_id")?.takeIf { it.isNotBlank() }
+            }
+            val outcome = afterInbox(primary.httpStatus, primary.body, ids, consecutiveFailures, randomUnit)
+            if (primary.httpStatus !in 200..299) return PollFetch(outcome, primary)
+            val general = source.fetchInbox(1)
+            val pending = source.fetchPendingInbox()
+            return PollFetch(outcome, primary, general, pending)
+        } finally {
+            gate.leave()
+        }
     }
 
     fun threadIdsForCycle(inboxStatus: Int, threadIds: List<String>): List<String> {
