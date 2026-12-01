@@ -62,6 +62,8 @@ class InstagramTransport(
     val setup: StateFlow<SetupState> = _setup
 
     private var pollJob: Job? = null
+    private val pollGate = InstagramPoll.PollGate()
+    private var failureStreak = 0
 
     override suspend fun start() {
         if (account.isLoggedIn) {
@@ -122,6 +124,7 @@ class InstagramTransport(
     }
 
     private fun onLoggedIn() {
+        failureStreak = 0
         _setup.value = SetupState.Ready
         _status.value = TransportStatus.Ready
         startPolling()
@@ -129,6 +132,8 @@ class InstagramTransport(
 
     fun logout() {
         pollJob?.cancel()
+        pollJob = null
+        failureStreak = 0
         account.clear()
         _setup.value = SetupState.LoggedOut
         _status.value = TransportStatus.NeedsSetup("Log in to Instagram")
@@ -152,10 +157,19 @@ class InstagramTransport(
             runCatching { repo.deleteOrphanOptimisticDuplicates(ID) }
                 .onFailure { Log.w(TAG, "dup cleanup", it) }
             while (isActive) {
-                runCatching { syncInbox() }.onFailure { Log.w(TAG, "inbox sync", it) }
-                // Poll fast while open; a 30s background poll keeps DM latency usable without much
-                // battery cost (one small HTTPS GET). Realtime would need Instagram's MQTT stack.
-                delay(if (app?.isForeground == true) 12_000 else 30_000)
+                // A second start while this loop is inside pollOnce must not issue more requests.
+                if (!pollGate.tryEnter()) break
+                val outcome = try {
+                    runCatching { pollOnce() }.getOrElse {
+                        Log.w(TAG, "inbox sync", it)
+                        InstagramPoll.afterInbox(0, "", emptyList(), failureStreak, Math.random())
+                    }
+                } finally {
+                    pollGate.leave()
+                }
+                failureStreak = outcome.nextFailureCount
+                val wait = outcome.delayMs ?: if (app?.isForeground == true) 12_000L else 30_000L
+                delay(wait)
             }
         }
     }
@@ -167,29 +181,37 @@ class InstagramTransport(
      * only sometimes. Pending threads (people not accepted yet) land in the secondary inbox,
      * matching how Instagram itself keeps requests out of your notifications.
      */
-    private suspend fun syncInbox() {
-        val primary = api.fetchInbox()?.optJSONObject("inbox")
-        syncThreads(primary, InboxCategory.PRIMARY, "primary")
-        syncThreads(api.fetchInbox(folder = 1)?.optJSONObject("inbox"), InboxCategory.PRIMARY, "general")
-        syncThreads(api.fetchPendingInbox()?.optJSONObject("inbox"), InboxCategory.SECONDARY, "pending")
-        // When the listing itself fails there is nothing to iterate, and every existing
-        // conversation goes quiet even though each one is still readable on its own. Refresh the
-        // threads we already know by id so messages keep arriving; only genuinely new threads
-        // are missed until the listing recovers.
-        if (primary?.optJSONArray("threads") == null) refreshKnownThreads()
-    }
-
-    private suspend fun refreshKnownThreads() {
-        val known = repo.conversationsForTransport(ID)
-        if (known.isEmpty()) return
-        Log.i(TAG, "inbox listing unavailable; refreshing ${known.size} known threads by id")
-        for (c in known) {
-            val thread = runCatching { api.fetchThread(c.externalId) }
-                .onFailure { Log.w(TAG, "thread ${c.externalId} refresh failed", it) }
-                .getOrNull() ?: continue
-            runCatching { syncThread(thread, c.category) }
-                .onFailure { Log.w(TAG, "thread ${c.externalId} sync failed", it) }
+    /**
+     * One inbox GET. A 4xx does not fetch general, pending, or each known thread, and the next
+     * poll waits on the backoff in [InstagramPoll].
+     */
+    private suspend fun pollOnce(): InstagramPoll.Outcome {
+        val page = api.fetchInbox()
+        val threads = page.json?.optJSONObject("inbox")?.optJSONArray("threads")
+        val ids = if (threads == null) emptyList() else (0 until threads.length()).map {
+            threads.optJSONObject(it)?.optString("thread_id").orEmpty()
+        }.filter { it.isNotBlank() }
+        val outcome = InstagramPoll.afterInbox(
+            httpStatus = page.httpStatus,
+            body = page.body,
+            threadIdsInListing = ids,
+            consecutiveFailures = failureStreak,
+            randomUnit = Math.random(),
+        )
+        if (page.httpStatus in 200..299 && threads != null) {
+            val seen = HashSet<String>()
+            for (id in outcome.threadIds) {
+                if (!seen.add(id)) continue
+                for (i in 0 until threads.length()) {
+                    val thread = threads.optJSONObject(i) ?: continue
+                    if (thread.optString("thread_id") == id) {
+                        syncThread(thread, InboxCategory.PRIMARY)
+                        break
+                    }
+                }
+            }
         }
+        return outcome
     }
 
     private suspend fun syncThreads(inbox: JSONObject?, category: InboxCategory, label: String = "") {

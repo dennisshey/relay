@@ -143,8 +143,10 @@ object InstagramLogin {
      *
      * `www.instagram.com/api/v1/direct_v2/` is not a route: with or without the session cookie it
      * returns the website HTML 404 (`class="not-logged-in"`, title "Page Not Found"). The direct
-     * routes are on `i.instagram.com`. A website login still must not send the Android 454 identity
-     * there — browser user agent, web app id, CSRF, and the session cookies.
+     * routes are on `i.instagram.com`. That host answers a cookie-only call with HTTP 400
+     * `error_code` 4415001 (`Prompt has contribution`) and nothing else — no prompt URL. The same
+     * call with an `IGT:2` bearer built from `ds_user_id` and `sessionid` is accepted and, for a
+     * bad session, returns `login_required`. A website login has the cookie but not that bearer.
      */
     fun directTransport(
         surface: SessionSurface,
@@ -165,7 +167,9 @@ object InstagramLogin {
             surface = surface,
             base = APP_API_BASE,
             origin = APP_ORIGIN,
-            headers = webDirectHeaders(browserUserAgent, csrf, sessionId, userId, wwwClaim, mid, rur),
+            headers = webDirectHeaders(
+                browserUserAgent, csrf, sessionId, userId, wwwClaim, mid, rur, deviceId,
+            ),
         )
     } else {
         DirectTransport(
@@ -179,7 +183,27 @@ object InstagramLogin {
         )
     }
 
-    /** Headers for www.instagram.com direct calls. Browser identity, not the Android app. */
+    /**
+     * `X-ASBD-ID` from Instagram's `BDHeaderConfig` in the www.instagram.com bundle on 2026-12-01.
+     * The web client sends it on direct calls.
+     */
+    const val WEB_ASBD_ID = "359341"
+
+    /**
+     * Private-API session header for a website cookie. `direct_v2` returns 4415001 until this is
+     * present; it does not require the Android app identity.
+     */
+    fun webSessionAuthorization(userId: String?, sessionId: String?): String? {
+        if (userId.isNullOrBlank() || sessionId.isNullOrBlank()) return null
+        val json = JSONObject()
+            .put("ds_user_id", userId)
+            .put("sessionid", sessionId)
+            .toString()
+        val encoded = Base64.getEncoder().encodeToString(json.toByteArray(Charsets.UTF_8))
+        return "Bearer IGT:2:$encoded"
+    }
+
+    /** Headers for direct calls that use a website login. Not the Android 454 client. */
     fun webDirectHeaders(
         userAgent: String,
         csrf: String?,
@@ -188,17 +212,22 @@ object InstagramLogin {
         wwwClaim: String?,
         mid: String?,
         rur: String?,
+        webDeviceId: String,
     ): Map<String, String> {
         val headers = linkedMapOf(
             "User-Agent" to userAgent,
             "Accept" to "*/*",
             "X-IG-App-ID" to InstagramDevice.WEB_APP_ID,
+            "X-ASBD-ID" to WEB_ASBD_ID,
             "X-Requested-With" to "XMLHttpRequest",
             "Referer" to WEB_DIRECT_REFERER,
             "Origin" to WEB_ORIGIN,
             "X-IG-WWW-Claim" to (wwwClaim?.takeIf { it.isNotBlank() } ?: "0"),
+            "X-Web-Device-Id" to webDeviceId,
         )
+        if (!mid.isNullOrBlank()) headers["X-Mid"] = mid
         if (!csrf.isNullOrBlank()) headers["X-CSRFToken"] = csrf
+        webSessionAuthorization(userId, sessionId)?.let { headers["Authorization"] = it }
         val cookie = webSessionCookie(csrf, sessionId, userId, mid, rur)
         if (cookie.isNotEmpty()) headers["Cookie"] = cookie
         return headers

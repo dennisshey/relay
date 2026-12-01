@@ -138,13 +138,23 @@ class InstagramLoginTest {
         assertTrue(cookie.contains("sessionid=session-cookie"))
         assertTrue(cookie.contains("csrftoken=csrf-cookie"))
         assertTrue(cookie.contains("ds_user_id=42"))
-        assertFalse(web.headers.containsKey("Authorization"))
         assertFalse(web.headers.containsKey("X-IG-Capabilities"))
         assertFalse(web.headers.containsKey("X-Bloks-Version-Id"))
         assertFalse(web.headers.containsKey("X-IG-Android-ID"))
         assertFalse(web.headers["User-Agent"]!!.startsWith("Instagram "))
         assertFalse(web.headers["User-Agent"]!!.contains(InstagramDevice.APP_VERSION))
         assertEquals("XMLHttpRequest", web.headers["X-Requested-With"])
+        assertEquals(InstagramLogin.WEB_ASBD_ID, web.headers["X-ASBD-ID"])
+        assertEquals("device-guid", web.headers["X-Web-Device-Id"])
+        val bearer = web.headers["Authorization"]!!
+        assertTrue(bearer.startsWith("Bearer IGT:2:"))
+        assertFalse(bearer.contains("stale"))
+        val bearerJson = String(
+            java.util.Base64.getDecoder().decode(bearer.removePrefix("Bearer IGT:2:")),
+            Charsets.UTF_8,
+        )
+        assertTrue(bearerJson.contains("\"ds_user_id\":\"42\""))
+        assertTrue(bearerJson.contains("\"sessionid\":\"session-cookie\""))
 
         val inboxLog = InstagramLogin.debugRequestLine("GET", inbox, web.headers["Cookie"], 200)
         assertEquals(

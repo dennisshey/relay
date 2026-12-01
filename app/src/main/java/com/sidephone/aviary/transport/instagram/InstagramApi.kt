@@ -448,54 +448,23 @@ class InstagramApi(
      * walk and we keep what we already have, which is what matters: the newest threads, the ones
      * with new messages in them.
      */
-    fun fetchInbox(folder: Int? = null): JSONObject? {
+    /** One inbox GET. A 4xx is returned as-is so the poll can stop instead of trying more URLs. */
+    data class InboxPage(val httpStatus: Int, val body: String, val json: JSONObject?)
+
+    fun fetchInbox(folder: Int? = null): InboxPage {
         val label = if (folder == null) "primary" else "folder$folder"
         val transport = sessionTransport()
         val folderParam = folder?.let { "&folder=$it" }.orEmpty()
-        val merged = JSONArray()
-        var cursor: String? = null
-        var pages = 0
-        val failure = InboxFailure()
-
-        while (pages < MAX_INBOX_PAGES && merged.length() < MAX_INBOX_THREADS) {
-            val page = pageSizes.firstNotNullOfOrNull { size ->
-                val c = cursor?.let { "&cursor=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
-                inboxRequest(
-                    transport,
-                    InstagramLogin.directUrl(
-                        transport.base,
-                        "${InstagramLogin.PATH_INBOX}?visual_message_return_type=unseen" +
-                            "&thread_message_limit=10&persistentBadging=true&limit=$size$folderParam$c",
-                    ),
-                    label,
-                    // A failing page is the expected end of the walk, not an error.
-                    quiet = true,
-                    failure = failure,
-                )?.optJSONObject("inbox")?.takeIf { it.optJSONArray("threads") != null }
-            } ?: break
-
-            val threads = page.optJSONArray("threads") ?: break
-            for (i in 0 until threads.length()) merged.put(threads.get(i))
-            pages++
-            if (!page.optBoolean("has_older")) break
-            cursor = page.optString("oldest_cursor").ifBlank { null } ?: break
-        }
-
-        // A folder that is simply empty returns a valid first page with no threads; only a
-        // first page that never succeeded means the listing is unreadable.
-        if (pages == 0) {
-            Log.w(TAG, "inbox[$label]: unreadable — HTTP ${failure.code} ${failure.body}".trimEnd())
-            return null
-        }
-        Log.i(TAG, "inbox[$label]: ${merged.length()} threads over $pages page(s)")
-        // Hand back an inbox-shaped object carrying every thread we managed to collect.
-        return JSONObject().put("inbox", JSONObject().put("threads", merged))
+        return inboxRequest(
+            transport,
+            InstagramLogin.directUrl(
+                transport.base,
+                "${InstagramLogin.PATH_INBOX}?visual_message_return_type=unseen" +
+                    "&thread_message_limit=10&persistentBadging=true&limit=20$folderParam",
+            ),
+            label,
+        )
     }
-
-    /** Page sizes to try, largest first. See [fetchInbox] for why a full page can fail. */
-    private val pageSizes = listOf(5, 3, 2, 1)
-    private val MAX_INBOX_PAGES = 8
-    private val MAX_INBOX_THREADS = 30
 
     /**
      * One thread's recent history, by id. A last resort for when the listing can't be paged at
@@ -526,47 +495,36 @@ class InstagramApi(
                 "${InstagramLogin.PATH_PENDING_INBOX}?visual_message_return_type=unseen&thread_message_limit=10&persistentBadging=true&limit=20",
             ),
             "pending",
-        )
-    }
-
-    /** Last inbox response that did not contain a thread list. Logged without tokens or message text. */
-    private class InboxFailure {
-        var code: Int = 0
-        var body: String = ""
+        ).json
     }
 
     /**
-     * One inbox GET. A failure here used to return null and say nothing, so a session Instagram
-     * had quietly invalidated looked identical to an empty inbox — messages simply stopped
-     * arriving with no indication why. Report the status and a redacted body instead.
+     * One inbox GET. Logs status plus key names and prompt/url fields. Cookie values and message
+     * text stay out of the log.
      */
     private fun inboxRequest(
         transport: InstagramLogin.DirectTransport,
         url: String,
         label: String,
-        quiet: Boolean = false,
-        failure: InboxFailure? = null,
-    ): JSONObject? {
+    ): InboxPage {
         val req = Request.Builder().url(url).get().applyHeaders(transport.headers).build()
         execute(req).use { resp ->
             capture(resp)
             val text = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(text) }.getOrNull()
             if (json?.optJSONObject("inbox")?.optJSONArray("threads") == null) {
-                val redacted = InstagramLogin.redactForLog(text)
-                failure?.let {
-                    it.code = resp.code
-                    it.body = redacted
-                }
-                if (!quiet) Log.w(TAG, "inbox[$label] unusable: HTTP ${resp.code} $redacted")
+                Log.w(TAG, "inbox[$label]: HTTP ${resp.code} ${InstagramPoll.responseShape(text)}")
+            } else {
+                val n = json.optJSONObject("inbox")?.optJSONArray("threads")?.length() ?: 0
+                Log.i(TAG, "inbox[$label]: $n threads")
             }
-            return json
+            return InboxPage(resp.code, text, json)
         }
     }
 
     /** Find a message's client_context by scanning the current inbox — needed to thread a reply. */
     fun clientContextFor(itemId: String): String? {
-        val threads = fetchInbox()?.optJSONObject("inbox")?.optJSONArray("threads") ?: return null
+        val threads = fetchInbox().json?.optJSONObject("inbox")?.optJSONArray("threads") ?: return null
         for (i in 0 until threads.length()) {
             val items = threads.optJSONObject(i)?.optJSONArray("items") ?: continue
             for (j in 0 until items.length()) {
