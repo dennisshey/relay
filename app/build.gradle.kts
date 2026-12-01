@@ -19,7 +19,12 @@ android {
         versionName = "0.2.5"
 
         // SP-01 is arm64; ship only that ABI to keep the APK small.
-        ndk { abiFilters += "arm64-v8a" }
+        // -PextraAbis=x86_64 adds an ABI for an emulator launch check. It is not the sideload APK.
+        ndk {
+            abiFilters += "arm64-v8a"
+            val extra = (findProperty("extraAbis") as String?).orEmpty()
+            extra.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { abiFilters += it }
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -37,11 +42,13 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // The sideload test APK. Non-debuggable so ART can AOT-compile it; R8 and resource
+            // shrinking are what actually make scrolling faster than a debug build.
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Sign with the debug key so release builds install directly for on-device testing.
-            // The win here is a non-debuggable, AOT-friendly build — Compose scrolling is far
-            // smoother than a debug build on low-end hardware.
+            // Same debug keystore as assembleDebug, so `adb install -r` keeps the existing app data.
             signingConfig = signingConfigs.getByName("debug")
         }
     }
@@ -56,6 +63,11 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+    lint {
+        // assembleRelease runs lintVital. This AGP's lint cannot read Kotlin 2.1 metadata
+        // (the same reason CI does not run lintDebug), so it cannot gate the test APK.
+        checkReleaseBuilds = false
     }
     sourceSets {
         getByName("main") {
@@ -105,6 +117,11 @@ dependencies {
     implementation("org.signal:libsignal-android:0.86.5")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+
+    // Installs assets/dexopt/baseline.prof on first launch so ART AOT-compiles startup,
+    // the inbox, and the thread screen. Play install does this at install time; sideload
+    // does it from this library as soon as the process starts.
+    implementation("androidx.profileinstaller:profileinstaller:1.3.1")
 
     // Watchdog: a periodic worker that restarts the receive service if the OEM killed it.
     implementation("androidx.work:work-runtime-ktx:2.9.0")
