@@ -1,6 +1,7 @@
 name: CI
 
-# Debug unit tests on pull requests and on pushes to main.
+# Unit tests, then the release test APK (R8, shrinkResources, baseline profile).
+# The APK is signed with the committed debug keystore.
 #
 # lintDebug is not run. On current main it fails with 7 existing errors: a lint
 # crash analyzing ThreadScreen.kt (Kotlin metadata 2.1.0 vs the 2.0.0 maximum
@@ -19,12 +20,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  unit-tests:
+  build:
     name: Unit tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -48,14 +51,66 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest
 
-      - name: Build debug APK
-        run: ./gradlew :app:assembleDebug
+      - name: Build release APK
+        run: ./gradlew :app:assembleRelease
 
-      - name: Upload debug APK
+      - name: Check release APK
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          # R8 writes the mapping only when minify runs.
+          test -s app/build/outputs/mapping/release/mapping.txt
+          unzip -l "$APK" | grep -q 'assets/dexopt/baseline.prof'
+          AAPT=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name aapt -type f | sort | tail -1)
+          BADGING=$("$AAPT" dump badging "$APK")
+          echo "$BADGING" | grep -q "package: name='com.sidephone.aviary'"
+          if echo "$BADGING" | grep -q "application-debuggable"; then
+            echo "release APK is debuggable"
+            exit 1
+          fi
+          echo "R8 mapping present, baseline profile packaged, debuggable=false"
+
+      - name: Save arm64 release APK
+        run: cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/relay-release.apk"
+
+      # /dev/kvm is often root-only until udev runs. The emulator then dies mid-boot.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      # This emulator is x86_64. The sideload APK is arm64-only, so the launch check rebuilds
+      # the same release variant with x86_64 JNI. R8 output is the same; only the native libs differ.
+      - name: Launch release APK
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-boot-timeout: 1200
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect
+          script: |
+            set -euo pipefail
+            chmod +x gradlew
+            ./gradlew :app:assembleRelease -PextraAbis=x86_64
+            adb install -r -t app/build/outputs/apk/release/app-release.apk
+            adb shell am start -W -n com.sidephone.aviary/.MainActivity
+            sleep 5
+            pid=$(adb shell pidof com.sidephone.aviary | tr -d '\r'); echo "launched pid=$pid"; test -n "$pid"
+
+      - name: Restore arm64 release APK
+        if: always()
+        run: cp "$RUNNER_TEMP/relay-release.apk" app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
-          name: relay-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: relay-release-apk
+          path: ${{ runner.temp }}/relay-release.apk
           if-no-files-found: error
 
       - name: Upload test reports
@@ -67,3 +122,40 @@ jobs:
             app/build/reports/tests/testDebugUnitTest/
             app/build/test-results/testDebugUnitTest/
           if-no-files-found: ignore
+
+  # Write access stays in this job. The build job checks out without credentials,
+  # so Gradle never sees a token that can push.
+  draft-release:
+    name: Draft release
+    needs: build
+    if: github.event_name == 'pull_request' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: relay-release-apk
+          path: dist
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHA="${{ github.event.pull_request.head.sha }}"
+          SHORT="${SHA::7}"
+          TAG="test-${SHORT}"
+          APK=$(find dist -name '*.apk' -print -quit)
+          test -n "$APK"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "draft $TAG already exists"
+          else
+            gh release create "$TAG" "$APK" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "test-${SHORT}" \
+              --target "$SHA" \
+              --notes "Release test APK from ${SHA}. R8, shrinkResources, baseline profile. Signed with the debug keystore. Not published."
+          fi

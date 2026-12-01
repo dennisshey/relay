@@ -1,0 +1,20 @@
+# Startup. ProfileInstaller (and Play install) AOT-compiles these on the release APK.
+# Class rules cannot carry H/S/P flags. Method rules can.
+Lcom/sidephone/aviary/MainActivity;
+HSPLcom/sidephone/aviary/MainActivity;-><init>()V
+HSPLcom/sidephone/aviary/MainActivity;->onCreate(Landroid/os/Bundle;)V
+Lcom/sidephone/aviary/RelayApp;
+HSPLcom/sidephone/aviary/RelayApp;-><init>()V
+HSPLcom/sidephone/aviary/RelayApp;->onCreate()V
+Lcom/sidephone/aviary/MainActivityKt;
+HSPLcom/sidephone/aviary/MainActivityKt;->access$AviaryNav(Lcom/sidephone/aviary/RelayApp;Ljava/lang/Long;Ljava/lang/String;Landroidx/compose/runtime/Composer;I)V
+Lcom/sidephone/aviary/ui/ThemeKt;
+HSPLcom/sidephone/aviary/ui/ThemeKt;->AviaryTheme(Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;I)V
+
+# Thread list.
+Lcom/sidephone/aviary/ui/InboxScreenKt;
+HSPLcom/sidephone/aviary/ui/InboxScreenKt;->InboxScreen(Lcom/sidephone/aviary/RelayApp;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;I)V
+
+# Thread screen.
+Lcom/sidephone/aviary/ui/ThreadScreenKt;
+HSPLcom/sidephone/aviary/ui/ThreadScreenKt;->ThreadScreen(Lcom/sidephone/aviary/RelayApp;JLkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/Composer;II)V
