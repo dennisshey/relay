@@ -13,19 +13,21 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  unit-tests:
+  build:
     name: Unit tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -105,8 +107,33 @@ jobs:
           path: ${{ runner.temp }}/relay-release.apk
           if-no-files-found: error
 
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+
+  # Write access stays in this job. The build job checks out without credentials,
+  # so Gradle never sees a token that can push.
+  draft-release:
+    name: Draft release
+    needs: build
+    if: github.event_name == 'pull_request' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: relay-release-apk
+          path: dist
+
       - name: Draft release
-        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -114,7 +141,8 @@ jobs:
           SHA="${{ github.event.pull_request.head.sha }}"
           SHORT="${SHA::7}"
           TAG="test-${SHORT}"
-          APK="${RUNNER_TEMP}/relay-release.apk"
+          APK=$(find dist -name '*.apk' -print -quit)
+          test -n "$APK"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "draft $TAG already exists"
           else
@@ -125,13 +153,3 @@ jobs:
               --target "$SHA" \
               --notes "Release test APK from ${SHA}. R8, shrinkResources, baseline profile. Signed with the debug keystore. Not published."
           fi
-
-      - name: Upload test reports
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: unit-test-reports
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/
-          if-no-files-found: ignore
