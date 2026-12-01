@@ -24,9 +24,10 @@ import javax.crypto.spec.SecretKeySpec
  * Kept free of Android types so the header, fallback, and challenge paths can be tested
  * with synthetic responses.
  *
- * The mobile key comes from `ig-set-password-encryption-*` on `launcher/sync/` (and, if that
- * omits them, `qe/sync/`). The web fallback reads `InstagramPasswordEncryption` out of the
- * login HTML and seals the password as `#PWD_INSTAGRAM_BROWSER:10`.
+ * The password key is read from the instagram.com login page first (`InstagramPasswordEncryption`)
+ * and the password is sealed as `#PWD_INSTAGRAM_BROWSER:10`. The private `launcher/sync/` and
+ * `qe/sync/` headers are only a fallback: posting that key to `accounts/login/` is rejected as
+ * an out-of-date app for every pinned Android version.
  */
 object InstagramLogin {
 
@@ -68,12 +69,212 @@ object InstagramLogin {
         return EncryptionKey(id, key, KeyKind.APP)
     }
 
+    const val WEB_LOGIN_URL = "https://www.instagram.com/accounts/login/"
+
     /**
      * Order [InstagramApi] uses when asking Instagram for a password key.
-     * `launcher/sync/` is what current clients read; `qe/sync/` is the old call;
-     * `web` is the login-page fallback.
+     * `web` is the instagram.com login page. `launcher/sync/` and `qe/sync/` are the private
+     * Android calls, used only when the page has no key.
      */
-    val PASSWORD_KEY_SOURCES = listOf("launcher/sync/", "qe/sync/", "web")
+    val PASSWORD_KEY_SOURCES = listOf("web", "launcher/sync/", "qe/sync/")
+
+    /** GET headers for the login page. A browser user agent, not the Android app. */
+    fun webPageHeaders(userAgent: String): Map<String, String> = linkedMapOf(
+        "User-Agent" to userAgent,
+        "Accept" to "text/html,application/xhtml+xml",
+    )
+
+    /** POST headers for the website login and its 2FA submit. */
+    fun webLoginHeaders(
+        userAgent: String,
+        csrf: String,
+        wwwClaim: String,
+        rollout: String?,
+    ): Map<String, String> {
+        val headers = linkedMapOf(
+            "User-Agent" to userAgent,
+            "X-CSRFToken" to csrf,
+            "X-IG-App-ID" to InstagramDevice.WEB_APP_ID,
+            "X-Requested-With" to "XMLHttpRequest",
+            "Referer" to WEB_LOGIN_URL,
+            "Origin" to "https://www.instagram.com",
+            "X-IG-WWW-Claim" to wwwClaim,
+            "Cookie" to "csrftoken=$csrf",
+        )
+        if (!rollout.isNullOrBlank()) headers["X-Instagram-AJAX"] = rollout
+        return headers
+    }
+
+    const val WEB_API_BASE = "https://www.instagram.com/api/v1"
+    const val APP_API_BASE = "https://i.instagram.com/api/v1"
+    const val WEB_ORIGIN = "https://www.instagram.com"
+    const val APP_ORIGIN = "https://i.instagram.com"
+    const val WEB_DIRECT_REFERER = "https://www.instagram.com/direct/inbox/"
+
+    /** Where the saved session was created. Direct calls have to use the matching host and headers. */
+    enum class SessionSurface { WEB, APP }
+
+    data class DirectTransport(
+        val surface: SessionSurface,
+        val base: String,
+        val origin: String,
+        val headers: Map<String, String>,
+    )
+
+    /**
+     * A website login stores `sessionid` and does not mint the mobile `IG-Set-Authorization` bearer.
+     * An older private-API login always has that bearer. An explicit stored surface wins, including
+     * when a previous mobile bearer is still sitting next to a new web cookie.
+     */
+    fun sessionSurface(stored: String?, authorization: String?, sessionId: String?): SessionSurface {
+        when (stored?.trim()?.lowercase()) {
+            "web" -> return SessionSurface.WEB
+            "app" -> return SessionSurface.APP
+        }
+        return if (!sessionId.isNullOrBlank() && authorization.isNullOrBlank()) {
+            SessionSurface.WEB
+        } else {
+            SessionSurface.APP
+        }
+    }
+
+    /**
+     * Inbox and DM calls for [surface]. A web session is rejected on `i.instagram.com` when the
+     * request still presents the Android 454 app id and user agent (HTTP 400, error 4415001).
+     */
+    fun directTransport(
+        surface: SessionSurface,
+        browserUserAgent: String,
+        appUserAgent: String,
+        csrf: String?,
+        sessionId: String?,
+        userId: String?,
+        wwwClaim: String?,
+        mid: String?,
+        rur: String?,
+        authorization: String?,
+        androidId: String,
+        deviceId: String,
+        familyDeviceId: String,
+    ): DirectTransport = if (surface == SessionSurface.WEB) {
+        DirectTransport(
+            surface = surface,
+            base = WEB_API_BASE,
+            origin = WEB_ORIGIN,
+            headers = webDirectHeaders(browserUserAgent, csrf, sessionId, userId, wwwClaim, mid, rur),
+        )
+    } else {
+        DirectTransport(
+            surface = surface,
+            base = APP_API_BASE,
+            origin = APP_ORIGIN,
+            headers = appDirectHeaders(
+                appUserAgent, csrf, sessionId, userId, wwwClaim, mid, authorization,
+                androidId, deviceId, familyDeviceId,
+            ),
+        )
+    }
+
+    /** Headers for www.instagram.com direct calls. Browser identity, not the Android app. */
+    fun webDirectHeaders(
+        userAgent: String,
+        csrf: String?,
+        sessionId: String?,
+        userId: String?,
+        wwwClaim: String?,
+        mid: String?,
+        rur: String?,
+    ): Map<String, String> {
+        val headers = linkedMapOf(
+            "User-Agent" to userAgent,
+            "Accept" to "*/*",
+            "X-IG-App-ID" to InstagramDevice.WEB_APP_ID,
+            "X-Requested-With" to "XMLHttpRequest",
+            "Referer" to WEB_DIRECT_REFERER,
+            "Origin" to WEB_ORIGIN,
+            "X-IG-WWW-Claim" to (wwwClaim?.takeIf { it.isNotBlank() } ?: "0"),
+        )
+        if (!csrf.isNullOrBlank()) headers["X-CSRFToken"] = csrf
+        val cookie = webSessionCookie(csrf, sessionId, userId, mid, rur)
+        if (cookie.isNotEmpty()) headers["Cookie"] = cookie
+        return headers
+    }
+
+    /** Headers for the private Android client. Used for mobile login and for sessions that logged in there. */
+    fun appDirectHeaders(
+        userAgent: String,
+        csrf: String?,
+        sessionId: String?,
+        userId: String?,
+        wwwClaim: String?,
+        mid: String?,
+        authorization: String?,
+        androidId: String,
+        deviceId: String,
+        familyDeviceId: String,
+    ): Map<String, String> {
+        val headers = linkedMapOf(
+            "User-Agent" to userAgent,
+            "X-IG-App-ID" to InstagramDevice.APP_ID,
+            "X-IG-App-Locale" to "en_US",
+            "X-IG-Capabilities" to InstagramDevice.CAPABILITIES,
+            "X-IG-Connection-Type" to "WIFI",
+            "X-IG-Device-ID" to deviceId,
+            "X-IG-Family-Device-ID" to familyDeviceId,
+            "X-IG-Android-ID" to androidId,
+            "X-IG-Device-Locale" to "en_US",
+            "X-IG-Mapped-Locale" to "en_US",
+            "X-Bloks-Version-Id" to InstagramDevice.BLOKS_VERSION_ID,
+            "X-Bloks-Is-Layout-RTL" to "false",
+            "Accept-Language" to "en-US",
+            "X-IG-WWW-Claim" to (wwwClaim?.takeIf { it.isNotBlank() } ?: "0"),
+            "IG-INTENDED-USER-ID" to (userId?.takeIf { it.isNotBlank() } ?: "0"),
+            "X-FB-HTTP-Engine" to "Tigon/MNS/TCP",
+        )
+        if (!mid.isNullOrBlank()) headers["X-MID"] = mid
+        if (!authorization.isNullOrBlank()) headers["Authorization"] = authorization
+        if (!csrf.isNullOrBlank()) headers["Cookie"] = "csrftoken=$csrf; sessionid=${sessionId.orEmpty()}"
+        return headers
+    }
+
+    fun webSessionCookie(csrf: String?, sessionId: String?, userId: String?, mid: String?, rur: String?): String =
+        listOfNotNull(
+            csrf?.takeIf { it.isNotBlank() }?.let { "csrftoken=$it" },
+            sessionId?.takeIf { it.isNotBlank() }?.let { "sessionid=$it" },
+            userId?.takeIf { it.isNotBlank() }?.let { "ds_user_id=$it" },
+            mid?.takeIf { it.isNotBlank() }?.let { "mid=$it" },
+            rur?.takeIf { it.isNotBlank() }?.let { "rur=$it" },
+        ).joinToString("; ")
+
+    /**
+     * Short failure text for logcat. Keeps status and error codes. Drops tokens and any message
+     * or DM text, which can show up next to those codes.
+     */
+    fun redactForLog(body: String, limit: Int = 180): String {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return ""
+        val json = runCatching { JSONObject(trimmed) }.getOrNull()
+        val summary = if (json != null) {
+            val content = json.optJSONObject("content")
+            val code = content?.opt("error_code") ?: json.opt("error_code")
+            listOfNotNull(
+                json.optString("status").takeIf { it.isNotBlank() }?.let { "status=$it" },
+                json.optString("status_code").takeIf { it.isNotBlank() }?.let { "status_code=$it" },
+                json.optString("error_type").takeIf { it.isNotBlank() }?.let { "error_type=$it" },
+                code?.toString()?.takeIf { it.isNotBlank() && it != "null" }?.let { "error_code=$it" },
+                content?.optString("status")?.takeIf { it.isNotBlank() }?.let { "content.status=$it" },
+            ).joinToString(" ").ifBlank { "unparsed" }
+        } else {
+            trimmed
+                .replace(PLAIN_SECRET, "$1=redacted")
+                .replace(Regex("\\s+"), " ")
+        }
+        return summary.take(limit)
+    }
+
+    private val PLAIN_SECRET = Regex(
+        "(?i)(sessionid|csrftoken|ds_user_id|authorization|bearer|token|password|enc_password)[=:][^\\s&;,\"']+",
+    )
 
     /** First source that returns a key wins. A null fetch means "try the next source." */
     fun fetchPasswordKey(fetch: (String) -> EncryptionKey?): EncryptionKey? {
