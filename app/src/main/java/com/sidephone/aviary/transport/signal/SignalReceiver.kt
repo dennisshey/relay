@@ -91,12 +91,16 @@ class SignalReceiver(
         val identity = account.identity(SignalAccount.KIND_PNI) ?: return
         val action = pniRepairAction(pni.hasSignedPreKey(), pni.meta(PNI_REPAIR_UPLOADED) == "1")
         if (action == PniRepairAction.NONE) return
-        val keys = when (action) {
-            PniRepairAction.GENERATE -> IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
-            PniRepairAction.UPLOAD_STORED -> pni.loadIdentityMaterial(identity, account.pniRegistrationId)
-                ?: IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
-            PniRepairAction.NONE -> return
-        }
+        val keys = keysForPniRepair(
+            action,
+            if (action == PniRepairAction.UPLOAD_STORED) {
+                pni.loadIdentityMaterial(identity, account.pniRegistrationId)
+            } else {
+                null
+            },
+        ) {
+            IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
+        } ?: return
         SignalApi(SignalTrust.okHttpClient(context)).uploadIdentityKeys(account.authToken(), "pni", keys)
         pni.putMeta(PNI_REPAIR_UPLOADED, "1")
         Log.i(TAG, "pni prekeys restored")
@@ -275,11 +279,37 @@ class SignalReceiver(
         val requestId = MiniProto.varintField(request, 4) ?: 0
 
         if (path == "/api/v1/message" && body != null) {
-            runCatching { processEnvelope(body) }
-                .onFailure { Log.w(TAG, "envelope processing failed", it) }
+            var duplicate = false
+            val failed = try {
+                processEnvelope(body)
+                false
+            } catch (e: DuplicateMessageException) {
+                duplicate = true
+                false
+            } catch (e: ProtocolDuplicateMessageException) {
+                duplicate = true
+                false
+            } catch (e: Exception) {
+                // Class name only: libsignal messages can echo key material.
+                Log.w(TAG, "envelope processing failed (${e.javaClass.simpleName})")
+                true
+            }
+            val key = envelopeAttemptKey(body)
+            val attempts = if (failed) {
+                envelopeAttempts.merge(key, 1) { left, right -> left + right } ?: 1
+            } else {
+                envelopeAttempts.remove(key)
+                0
+            }
+            val fate = envelopeFate(failed, duplicate, attempts)
+            if (fate == EnvelopeFate.RETRY) {
+                Log.i(TAG, "envelope retained for redelivery attempt=$attempts")
+            }
+            ackRequest(ws, requestId, websocketStatus(fate))
+        } else {
+            // Keepalive responses and empty-queue markers are not envelopes.
+            ackRequest(ws, requestId, 200)
         }
-        // Always ack so the server dequeues (empty-queue markers included).
-        ackRequest(ws, requestId)
     }
 
     private suspend fun processEnvelope(envelopeBytes: ByteArray) {
@@ -829,9 +859,13 @@ class SignalReceiver(
     private val retriedEnvelopes = java.util.Collections.newSetFromMap(
         java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     )
+    // How many times this process has failed the same server envelope. Reset when it is acknowledged.
+    private val envelopeAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
-    private fun ackRequest(ws: WebSocket, requestId: Long) {
-        val response = MiniProto.Writer().varint(1, requestId).varint(2, 200).string(3, "OK").toByteArray()
+    private fun ackRequest(ws: WebSocket, requestId: Long, status: Int) {
+        val response = MiniProto.Writer().varint(1, requestId).varint(2, status.toLong())
+            .string(3, if (status in 200..299) "OK" else "retry")
+            .toByteArray()
         ws.send(MiniProto.Writer().varint(1, 2).bytes(3, response).toByteArray().toByteString())
     }
 

@@ -118,27 +118,45 @@ class AviaryProtocolStore(
         storeKyberPreKey(keys.lastResortKyberPreKey.id, keys.lastResortKyberPreKey)
         keys.oneTimePreKeys.forEach { storePreKey(it.id, it) }
         keys.oneTimeKyberPreKeys.forEach { storeKyberPreKey(it.id, it) }
-        check(prefs.edit()
-            .putString(prefKey("${META}signedPreKeyId"), keys.signedPreKey.id.toString())
-            .putString(prefKey("${META}lastResortKyberId"), keys.lastResortKyberPreKey.id.toString())
-            .commit()) { "Couldn't persist Signal keys" }
+        commitIdentityMaterialRecords(stringPrefs(), keyPrefix, keys.toSerializedMaterial())
     }
 
-    internal fun loadIdentityMaterial(identity: IdentityKeyPair, registrationId: Int): IdentityKeys? = runCatching {
-        val signedId = meta("signedPreKeyId")?.toIntOrNull() ?: return null
-        val kyberId = meta("lastResortKyberId")?.toIntOrNull() ?: return null
-        fun ids(prefix: String) = prefs.all.keys
-            .filter { it.startsWith(prefKey(prefix)) }
-            .mapNotNull { it.removePrefix(prefKey(prefix)).toIntOrNull() }
-        IdentityKeys(
-            identityKeyPair = identity,
-            registrationId = registrationId,
-            signedPreKey = loadSignedPreKey(signedId),
-            lastResortKyberPreKey = loadKyberPreKey(kyberId),
-            oneTimePreKeys = ids(PRE).map { loadPreKey(it) },
-            oneTimeKyberPreKeys = ids(KYBER).filter { it != kyberId }.map { loadKyberPreKey(it) },
-        )
-    }.getOrNull()
+    internal fun loadIdentityMaterial(identity: IdentityKeyPair, registrationId: Int): IdentityKeys? {
+        val stored = loadIdentityMaterialRecords(stringPrefs(), keyPrefix) ?: return null
+        return runCatching { identityKeysFrom(stored, identity, registrationId) }.getOrNull()
+    }
+
+    internal fun identityKeysFrom(
+        stored: SerializedIdentityMaterial,
+        identity: IdentityKeyPair,
+        registrationId: Int,
+    ): IdentityKeys = IdentityKeys(
+        identityKeyPair = identity,
+        registrationId = registrationId,
+        signedPreKey = SignedPreKeyRecord(stored.signedRecord),
+        lastResortKyberPreKey = KyberPreKeyRecord(stored.lastResortKyberRecord),
+        oneTimePreKeys = stored.oneTimePreKeys.map { (_, bytes) -> PreKeyRecord(bytes) },
+        oneTimeKyberPreKeys = stored.oneTimeKyberPreKeys.map { (_, bytes) -> KyberPreKeyRecord(bytes) },
+    )
+
+    private fun IdentityKeys.toSerializedMaterial() = SerializedIdentityMaterial(
+        signedId = signedPreKey.id,
+        signedRecord = signedPreKey.serialize(),
+        lastResortKyberId = lastResortKyberPreKey.id,
+        lastResortKyberRecord = lastResortKyberPreKey.serialize(),
+        oneTimePreKeys = oneTimePreKeys.map { it.id to it.serialize() },
+        oneTimeKyberPreKeys = oneTimeKyberPreKeys.map { it.id to it.serialize() },
+    )
+
+    private fun stringPrefs(): StringPrefs = object : StringPrefs {
+        override fun keys() = prefs.all.keys
+        override fun get(key: String) = prefs.getString(key, null)
+        override fun putAll(entries: Map<String, String>) {
+            val edit = prefs.edit()
+            entries.forEach { (key, value) -> edit.putString(key, value) }
+            check(edit.commit()) { "Couldn't persist Signal keys" }
+        }
+    }
 
     override fun storePreKey(id: Int, record: PreKeyRecord) {
         super.storePreKey(id, record); put("$PRE$id", record.serialize())
@@ -253,13 +271,13 @@ class AviaryProtocolStore(
     private fun SignalProtocolAddress.key() = "$name.$deviceId"
 
     companion object {
-        private const val PRE = "prekey."
-        private const val SIGNED = "signed."
-        private const val KYBER = "kyber."
+        private const val PRE = PREKEY_PREFIX
+        private const val SIGNED = SIGNED_PREFIX
+        private const val KYBER = KYBER_PREFIX
         private const val SESSION = "session."
         private const val IDENTITY = "identity."
         private const val SENDERKEY = "senderkey."
-        private const val META = "meta."
+        private const val META = META_PREFIX
         private const val PNI_PREFIX = "pni."
     }
 }
