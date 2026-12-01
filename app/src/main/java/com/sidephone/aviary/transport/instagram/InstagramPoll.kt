@@ -21,12 +21,13 @@ object InstagramPoll {
     data class PollCounts(val inboxGets: Int, val threadGets: Int)
 
     /**
-     * One poll issues a single inbox GET. Thread ids are fetched only when the listing succeeded,
-     * and each id at most once. A 4xx or 429 fetches none.
+     * A successful primary listing is followed by the General folder and the pending inbox: 3 GETs.
+     * A 4xx or 429 stops after the primary GET. Thread ids from the body are not extra requests.
      */
     fun requestCounts(inboxStatus: Int, threadIdsInListing: List<String>): PollCounts {
-        val threads = threadIdsForCycle(inboxStatus, threadIdsInListing)
-        return PollCounts(inboxGets = 1, threadGets = threads.size)
+        val inboxGets = if (inboxStatus in 200..299) 3 else 1
+        val threadGets = if (inboxStatus in 200..299) 0 else threadIdsForCycle(inboxStatus, threadIdsInListing).size
+        return PollCounts(inboxGets = inboxGets, threadGets = threadGets)
     }
 
     fun threadIdsForCycle(inboxStatus: Int, threadIds: List<String>): List<String> {
@@ -83,7 +84,7 @@ object InstagramPoll {
             )
         }
         return Outcome(
-            inboxGets = 1,
+            inboxGets = 3,
             threadIds = threadIdsForCycle(httpStatus, threadIdsInListing),
             delayMs = null,
             nextFailureCount = 0,

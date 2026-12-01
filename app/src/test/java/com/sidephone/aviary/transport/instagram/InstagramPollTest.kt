@@ -34,6 +34,8 @@ class InstagramPollTest {
         assertEquals(1, counts.inboxGets)
         assertEquals(0, counts.threadGets)
         assertEquals(0, InstagramPoll.requestCounts(400, known + known).threadGets)
+        assertEquals(3, InstagramPoll.requestCounts(200, known).inboxGets)
+        assertEquals(0, InstagramPoll.requestCounts(200, known).threadGets)
     }
 
     @Test fun clientErrorDoesNotFanOutAndBacksOff() {
@@ -61,8 +63,9 @@ class InstagramPollTest {
         assertEquals(listOf("a", "b", "c"), outcome.threadIds)
         assertEquals(0, outcome.nextFailureCount)
         assertEquals(null, outcome.delayMs)
-        assertEquals(1, outcome.inboxGets)
-        assertEquals(3, InstagramPoll.requestCounts(200, ids).threadGets)
+        assertEquals(3, outcome.inboxGets)
+        assertEquals(3, InstagramPoll.requestCounts(200, ids).inboxGets)
+        assertEquals(0, InstagramPoll.requestCounts(200, ids).threadGets)
         assertEquals(3, InstagramPoll.threadIdsForCycle(200, ids + ids).size)
     }
 

@@ -182,36 +182,55 @@ class InstagramTransport(
      * matching how Instagram itself keeps requests out of your notifications.
      */
     /**
-     * One inbox GET. A 4xx does not fetch general, pending, or each known thread, and the next
-     * poll waits on the backoff in [InstagramPoll].
+     * Primary inbox, then General and pending when that call is 2xx. A 4xx or 429 does not make
+     * those two calls and does not fetch each known thread. All of this stays inside the poll gate.
      */
     private suspend fun pollOnce(): InstagramPoll.Outcome {
-        val page = api.fetchInbox()
-        val threads = page.json?.optJSONObject("inbox")?.optJSONArray("threads")
-        val ids = if (threads == null) emptyList() else (0 until threads.length()).map {
-            threads.optJSONObject(it)?.optString("thread_id").orEmpty()
-        }.filter { it.isNotBlank() }
+        val primary = api.fetchInbox()
+        val threads = primary.json?.optJSONObject("inbox")?.optJSONArray("threads")
+        val ids = threadIds(threads)
         val outcome = InstagramPoll.afterInbox(
-            httpStatus = page.httpStatus,
-            body = page.body,
+            httpStatus = primary.httpStatus,
+            body = primary.body,
             threadIdsInListing = ids,
             consecutiveFailures = failureStreak,
             randomUnit = Math.random(),
         )
-        if (page.httpStatus in 200..299 && threads != null) {
-            val seen = HashSet<String>()
-            for (id in outcome.threadIds) {
-                if (!seen.add(id)) continue
-                for (i in 0 until threads.length()) {
-                    val thread = threads.optJSONObject(i) ?: continue
-                    if (thread.optString("thread_id") == id) {
-                        syncThread(thread, InboxCategory.PRIMARY)
-                        break
-                    }
-                }
-            }
+        if (primary.httpStatus !in 200..299) return outcome
+        syncListedThreads(threads, outcome.threadIds, InboxCategory.PRIMARY)
+        val general = api.fetchInbox(folder = 1)
+        if (general.httpStatus in 200..299) {
+            val generalThreads = general.json?.optJSONObject("inbox")?.optJSONArray("threads")
+            syncListedThreads(generalThreads, InstagramPoll.threadIdsForCycle(general.httpStatus, threadIds(generalThreads)), InboxCategory.PRIMARY)
         }
+        val pending = api.fetchPendingInbox()
+        val pendingThreads = pending?.optJSONObject("inbox")?.optJSONArray("threads")
+        syncListedThreads(pendingThreads, InstagramPoll.threadIdsForCycle(200, threadIds(pendingThreads)), InboxCategory.SECONDARY)
         return outcome
+    }
+
+    private fun threadIds(threads: org.json.JSONArray?): List<String> {
+        if (threads == null) return emptyList()
+        return (0 until threads.length()).mapNotNull {
+            threads.optJSONObject(it)?.optString("thread_id")?.takeIf { id -> id.isNotBlank() }
+        }
+    }
+
+    /** Apply each listed thread once. Does not call [InstagramApi.fetchThread]. */
+    private suspend fun syncListedThreads(
+        threads: org.json.JSONArray?,
+        ids: List<String>,
+        category: InboxCategory,
+    ) {
+        if (threads == null) return
+        val wanted = ids.toSet()
+        val seen = HashSet<String>()
+        for (i in 0 until threads.length()) {
+            val thread = threads.optJSONObject(i) ?: continue
+            val id = thread.optString("thread_id")
+            if (id.isBlank() || id !in wanted || !seen.add(id)) continue
+            syncThread(thread, category)
+        }
     }
 
     private suspend fun syncThreads(inbox: JSONObject?, category: InboxCategory, label: String = "") {
