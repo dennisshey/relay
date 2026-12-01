@@ -8,6 +8,13 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 
+/** Some members accepted and some did not. The saved snapshot still lists [pending]. */
+internal class GroupPartialDelivery(val pending: Int) : Exception()
+
+/** A partial group send is shown as sent; only a total failure stays failed. */
+internal fun groupSendSucceeded(error: Throwable?): Boolean =
+    error == null || error is GroupPartialDelivery
+
 /** Persist the exact content and recipient snapshot so retries only send missing copies. */
 internal data class GroupDelivery(
     val content: ByteArray,
@@ -41,8 +48,11 @@ internal data class GroupDelivery(
         failures.filterIsInstance<SignalVerificationRequired>().firstOrNull()?.let { throw it }
         failures.filterIsInstance<com.sidephone.aviary.transport.SendDeferredException>()
             .maxByOrNull { it.retryAt }?.let { throw it }
-        check(failures.isEmpty()) {
-            "Not sent to ${failures.size} group member(s). ${failures.first().message}"
+        if (failures.isNotEmpty()) {
+            // Members who already accepted stay accepted. The caller shows the message as sent
+            // and retries only [pending], instead of failing the whole group.
+            if (state.accepted.isNotEmpty()) throw GroupPartialDelivery(state.pending.size)
+            error("Not sent to ${failures.size} group member(s). ${failures.first().message}")
         }
         return state
     }

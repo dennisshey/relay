@@ -9,6 +9,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.signal.libsignal.protocol.IdentityKey
+import org.signal.libsignal.protocol.UntrustedIdentityException
 import org.signal.libsignal.protocol.SessionBuilder
 import org.signal.libsignal.protocol.SessionCipher
 import org.signal.libsignal.protocol.SignalProtocolAddress
@@ -103,8 +104,9 @@ class SignalSender(
             }
             // Never send historical content to newly added members; stop retrying removed members.
             Log.i("SignalDelivery", "ts=$ts stage=group recipients=${state.recipients.size} accepted=${state.accepted.size} pending=${state.pending.size}")
+            val groupId = "group:" + Base64.encodeToString(masterKey, Base64.NO_WRAP)
             state.deliver(group.memberAcis.toSet(), { store.saveGroupDelivery(key, it) }) { member, content ->
-                sendContent(member, content, ts, null)
+                sendContent(member, content, ts, null, groupId)
                     .onFailure { SignalDiagnostics.failure("group-recipient", ts, it) }
                     .onSuccess { Log.i("SignalDelivery", "ts=$ts stage=recipient-accepted") }
             }
@@ -117,6 +119,7 @@ class SignalSender(
         recipientAci: String, media: java.io.File, contentType: String?, fileName: String?,
         caption: String, ts: Long,
     ): Result<Unit> = runCatching {
+        signalInfo("SignalAttachments", "stage=send-media bytes=${media.length()} group=false")
         val pointer = SignalAttachments(client.newBuilder().readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .callTimeout(30, java.util.concurrent.TimeUnit.MINUTES).build()).upload(account.authToken(), media, contentType, fileName)
@@ -130,6 +133,9 @@ class SignalSender(
         masterKey: ByteArray, group: SignalGroups.Info, media: java.io.File, contentType: String?,
         fileName: String?, caption: String, ts: Long,
     ): Result<Unit> = runCatching {
+        // Upload runs inside the group-content builder, before any recipient HTTP call, and only
+        // on the first attempt. A retry reuses the saved pointer, so there is no second upload.
+        signalInfo("SignalAttachments", "stage=send-media bytes=${media.length()} group=true")
         var dataMessage: ByteArray? = null
         val deliveredContent = sendGroupContent(masterKey, group, ts, "message") {
             val pointer = SignalAttachments(client.newBuilder()
@@ -273,7 +279,22 @@ class SignalSender(
         paddedContent: ByteArray,
         timestamp: Long,
         excludeDeviceId: Int?,
+        groupExternalId: String? = null,
     ): Result<Unit> = runCatching {
+        store.beginOutgoingGroup(groupExternalId)
+        try {
+            sendContentBody(recipientAci, paddedContent, timestamp, excludeDeviceId)
+        } finally {
+            store.endOutgoingGroup()
+        }
+    }
+
+    private fun sendContentBody(
+        recipientAci: String,
+        paddedContent: ByteArray,
+        timestamp: Long,
+        excludeDeviceId: Int?,
+    ) {
         store.checkSendCooldown(recipientAci, "messages")
         store.challenge.checkSendingAllowed()
         var refreshDevices = false
@@ -296,7 +317,7 @@ class SignalSender(
                         if (!store.containsSession(address) || !store.loadSession(address).hasSenderChain() ||
                             store.loadSession(address).remoteRegistrationId != d.getInt("registrationId")) {
                             store.deleteSession(address)
-                            SessionBuilder(store, address).process(buildBundle(d, identityKey))
+                            acceptIdentityOnce(address, buildBundle(d, identityKey))
                         }
                     }
                 }
@@ -317,7 +338,7 @@ class SignalSender(
             }
             if (messages.length() == 0) {
                 check(excludeDeviceId != null) { "Recipient has no registered devices" }
-                return@runCatching
+                return
             }
 
             val payload = JSONObject().apply {
@@ -360,8 +381,10 @@ class SignalSender(
                                 for (j in 0 until bundles.length()) {
                                     val device = bundles.getJSONObject(j)
                                     check(device.getInt("deviceId") == newDeviceId)
-                                    SessionBuilder(store, SignalProtocolAddress(recipientAci, newDeviceId))
-                                        .process(buildBundle(device, identity))
+                                    acceptIdentityOnce(
+                                        SignalProtocolAddress(recipientAci, newDeviceId),
+                                        buildBundle(device, identity),
+                                    )
                                 }
                             }
                         }
@@ -378,7 +401,30 @@ class SignalSender(
                 }
                 check(resp.isSuccessful) { "send failed HTTP ${resp.code}: $text" }
             }
-            return@runCatching
+            return
+        }
+    }
+
+    /**
+     * SessionBuilder rejects a changed identity key before saving it, so every retry threw the
+     * same UntrustedIdentityException. Accept the new key once, record the safety-number warning,
+     * and build the session a second time. A second rejection is returned to the caller.
+     */
+    private fun acceptIdentityOnce(address: SignalProtocolAddress, bundle: PreKeyBundle) {
+        var untrusted: org.signal.libsignal.protocol.IdentityKey? = null
+        acceptChangedIdentityOnce(
+            accept = {
+                val key = untrusted
+                if (key != null) store.saveIdentity(address, key)
+                else store.noteSafetyNumberChanged(address.name)
+            },
+        ) {
+            try {
+                SessionBuilder(store, address).process(bundle)
+            } catch (e: UntrustedIdentityException) {
+                untrusted = e.untrustedIdentity
+                throw e
+            }
         }
     }
 

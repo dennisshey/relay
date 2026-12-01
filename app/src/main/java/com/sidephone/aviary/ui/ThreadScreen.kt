@@ -249,6 +249,10 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                     val file = context.contentResolver.openInputStream(uri)?.use {
                         com.sidephone.aviary.data.MediaStore(context).importStream(it, type)
                     } ?: error("Couldn't open attachment")
+                    android.util.Log.i(
+                        "SignalAttachments",
+                        "stage=picked bytes=${file.length()} mime=${type ?: "unknown"}",
+                    )
                     Triple(file, type, displayName(context, uri))
                 }
                 // The upload belongs to the app, not this composable's lifetime. Navigating
@@ -379,6 +383,16 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                     ((it.transportId == "instagram" || it.transportId == "signal") &&
                         it.status == MessageStatus.SENT))
             }?.id
+            val safetyWarning = convo?.takeIf { it.transportId == "signal" }?.externalId
+                ?.let { app.signalTransport.safetyNumberWarning(it) }
+            if (safetyWarning != null) {
+                Text(
+                    safetyWarning,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),

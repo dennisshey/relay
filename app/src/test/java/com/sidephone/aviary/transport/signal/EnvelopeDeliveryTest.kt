@@ -1,5 +1,6 @@
 package com.sidephone.aviary.transport.signal
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -16,6 +17,24 @@ class EnvelopeDeliveryTest {
     @Test fun successAndDuplicatesAreDeletedFromTheServerQueue() {
         assertEquals(EnvelopeFate.ACK, envelopeFate(failed = false, duplicate = false, attempts = 1))
         assertEquals(EnvelopeFate.ACK, envelopeFate(failed = true, duplicate = true, attempts = 1))
+    }
+
+    @Test fun failureAfterDecryptIsNotAckedAsADuplicateWhilePlaintextIsSaved() {
+        val saved = PendingPlaintext("sender", 1, "", "body".encodeToByteArray())
+        val restored = PendingPlaintext.decode(saved.encode())
+        assertEquals(saved.sender, restored.sender)
+        assertEquals(saved.device, restored.device)
+        assertArrayEquals(saved.bytes, restored.bytes)
+        // Redelivery looks like a duplicate because the ratchet already moved, but the
+        // plaintext is still waiting to be recorded, so the envelope stays queued.
+        assertEquals(
+            EnvelopeFate.RETRY,
+            envelopeFate(failed = true, duplicate = true, attempts = 1, savedPlaintext = true),
+        )
+        assertEquals(
+            EnvelopeFate.ACK,
+            envelopeFate(failed = true, duplicate = true, attempts = 1, savedPlaintext = false),
+        )
     }
 
     @Test fun redeliveryKeyUsesTheServerGuidAndNotTheCiphertext() {

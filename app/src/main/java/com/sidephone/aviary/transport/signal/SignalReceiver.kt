@@ -279,29 +279,31 @@ class SignalReceiver(
         val requestId = MiniProto.varintField(request, 4) ?: 0
 
         if (path == "/api/v1/message" && body != null) {
+            val key = envelopeAttemptKey(body)
             var duplicate = false
+            var savedPlaintext = false
             val failed = try {
                 processEnvelope(body)
                 false
             } catch (e: DuplicateMessageException) {
-                duplicate = true
-                false
+                savedPlaintext = hasSavedPlaintext(key)
+                if (savedPlaintext) true else { duplicate = true; false }
             } catch (e: ProtocolDuplicateMessageException) {
-                duplicate = true
-                false
+                savedPlaintext = hasSavedPlaintext(key)
+                if (savedPlaintext) true else { duplicate = true; false }
             } catch (e: Exception) {
+                savedPlaintext = hasSavedPlaintext(key)
                 // Class name only: libsignal messages can echo key material.
                 Log.w(TAG, "envelope processing failed (${e.javaClass.simpleName})")
                 true
             }
-            val key = envelopeAttemptKey(body)
             val attempts = if (failed) {
                 envelopeAttempts.merge(key, 1) { left, right -> left + right } ?: 1
             } else {
                 envelopeAttempts.remove(key)
                 0
             }
-            val fate = envelopeFate(failed, duplicate, attempts)
+            val fate = envelopeFate(failed, duplicate, attempts, savedPlaintext)
             if (fate == EnvelopeFate.RETRY) {
                 Log.i(TAG, "envelope retained for redelivery attempt=$attempts")
             }
@@ -355,8 +357,17 @@ class SignalReceiver(
         var senderE164: String? = null
         var sender: String? = sourceServiceId
         var senderDevice = sourceDevice
+        val attemptKey = envelopeAttemptKey(envelopeBytes)
+        val savedPlaintext = activeStore.loadPendingPlaintext(attemptKey)
 
-        val plaintext: ByteArray = try {
+        val plaintext: ByteArray = if (savedPlaintext != null) {
+            // The ratchet already moved on the first attempt. Resume the saved content
+            // instead of decrypting again and treating the redelivery as a duplicate.
+            sender = savedPlaintext.sender.ifBlank { null }
+            senderE164 = savedPlaintext.e164.ifBlank { null }
+            senderDevice = savedPlaintext.device
+            savedPlaintext.bytes
+        } else try {
             synchronized(activeStore) { when (type) {
                 TYPE_DOUBLE_RATCHET -> {
                     val addr = SignalProtocolAddress(sourceServiceId ?: return, sourceDevice)
@@ -382,7 +393,15 @@ class SignalReceiver(
             maybeSendRetryReceipt(type, content, sourceServiceId, sourceDevice, sentTimestamp, e)
             throw e
         }
+        if (savedPlaintext == null) {
+            activeStore.savePendingPlaintext(
+                attemptKey,
+                PendingPlaintext(sender.orEmpty(), senderDevice, senderE164.orEmpty(), plaintext),
+            )
+        }
 
+        var processingFailed = false
+        try {
         val senderAci = sender ?: return
         val senderAddress = SignalProtocolAddress(senderAci, senderDevice)
         val contentProto = MiniProto.parse(stripPadding(plaintext))
@@ -476,6 +495,12 @@ class SignalReceiver(
 
         val dataMessage = MiniProto.bytesField(contentProto, 1) ?: return // Content.dataMessage
         processDataMessage(dataMessage, senderAci, senderE164, false, null, serverTimestamp)
+        } catch (e: Exception) {
+            processingFailed = true
+            throw e
+        } finally {
+            if (!processingFailed) activeStore.clearPendingPlaintext(attemptKey)
+        }
     }
 
     /**
@@ -861,6 +886,9 @@ class SignalReceiver(
     )
     // How many times this process has failed the same server envelope. Reset when it is acknowledged.
     private val envelopeAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private fun hasSavedPlaintext(key: String): Boolean =
+        store.hasPendingPlaintext(key) || pniStore?.hasPendingPlaintext(key) == true
 
     private fun ackRequest(ws: WebSocket, requestId: Long, status: Int) {
         val response = MiniProto.Writer().varint(1, requestId).varint(2, status.toLong())

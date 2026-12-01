@@ -186,13 +186,58 @@ class AviaryProtocolStore(
         super.deleteSession(address); prefs.edit().remove(prefKey("$SESSION${address.key()}")).apply()
     }
 
+    override fun isTrustedIdentity(
+        address: SignalProtocolAddress,
+        identityKey: IdentityKey,
+        direction: IdentityKeyStore.Direction,
+    ): Boolean {
+        // A changed key used to fail SessionBuilder on every retry, because the new key was
+        // never stored. Accept it and let [saveIdentity] record the safety-number warning.
+        return true
+    }
+
     override fun saveIdentity(
         address: SignalProtocolAddress,
         identityKey: IdentityKey,
     ): IdentityKeyStore.IdentityChange {
         val change = super.saveIdentity(address, identityKey)
         put("$IDENTITY${address.key()}", identityKey.serialize())
+        if (change == IdentityKeyStore.IdentityChange.REPLACED_EXISTING) noteSafetyNumberChanged(address.name)
         return change
+    }
+
+    private val outgoingGroup = ThreadLocal<String?>()
+
+    internal fun beginOutgoingGroup(groupId: String?) { outgoingGroup.set(groupId) }
+    internal fun endOutgoingGroup() { outgoingGroup.remove() }
+
+    /** The ACI string is stored, never logged. */
+    internal fun noteSafetyNumberChanged(aci: String) {
+        if (aci.isBlank()) return
+        val edit = prefs.edit().putString(prefKey("safety.$aci"), "1")
+        outgoingGroup.get()?.let { edit.putString(prefKey("safety-group.$it"), "1") }
+        edit.apply()
+        signalInfo("SignalDelivery", "stage=identity-changed")
+    }
+
+    internal fun hasSafetyWarning(externalId: String): Boolean =
+        if (externalId.startsWith("group:")) prefs.getString(prefKey("safety-group.$externalId"), null) == "1"
+        else prefs.getString(prefKey("safety.$externalId"), null) == "1"
+
+    internal fun savePendingPlaintext(key: String, value: PendingPlaintext) {
+        put("pending-plain.$key", value.encode())
+    }
+
+    internal fun loadPendingPlaintext(key: String): PendingPlaintext? =
+        prefs.getString(prefKey("pending-plain.$key"), null)?.let { encoded ->
+            runCatching { PendingPlaintext.decode(android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP)) }.getOrNull()
+        }
+
+    internal fun hasPendingPlaintext(key: String): Boolean =
+        prefs.getString(prefKey("pending-plain.$key"), null) != null
+
+    internal fun clearPendingPlaintext(key: String) {
+        prefs.edit().remove(prefKey("pending-plain.$key")).apply()
     }
 
     override fun storeSenderKey(

@@ -45,6 +45,9 @@ class GroupDeliveryTest {
             }
         }
         assertTrue(failed.isFailure)
+        assertTrue(failed.exceptionOrNull() is GroupPartialDelivery)
+        assertTrue(groupSendSucceeded(failed.exceptionOrNull()))
+        assertEquals(1, (failed.exceptionOrNull() as GroupPartialDelivery).pending)
         val restored = GroupDelivery.decode(disk)
         assertEquals(setOf("b"), restored.pending)
         val attempted = mutableListOf<String>()
