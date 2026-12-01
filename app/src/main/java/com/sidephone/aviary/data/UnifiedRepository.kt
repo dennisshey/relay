@@ -1,5 +1,6 @@
 package com.sidephone.aviary.data
 
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -303,6 +304,12 @@ class UnifiedRepository(private val db: AviaryDatabase) {
 
     suspend fun setStatusByExternal(transportId: String, externalId: String, status: MessageStatus) =
         db.messages().setStatusByExternal(transportId, externalId, status)
+
+    suspend fun statusByExternal(transportId: String, externalId: String): MessageStatus? =
+        db.messages().statusOfExternal(transportId, externalId)
+
+    /** Re-read the row and write inside one transaction so a receipt cannot be overwritten. */
+    suspend fun <T> inTransaction(block: suspend () -> T): T = db.withTransaction(block)
 
     /** Advance a sent message's delivery status FORWARD only (SENT→DELIVERED→READ by ordinal),
      *  so a late/out-of-order receipt never downgrades it. Compared in Kotlin because Room

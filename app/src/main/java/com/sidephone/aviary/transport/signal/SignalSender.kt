@@ -103,10 +103,10 @@ class SignalSender(
             }
             // Never send historical content to newly added members; stop retrying removed members.
             Log.i("SignalDelivery", "ts=$ts stage=group recipients=${state.recipients.size} accepted=${state.accepted.size} pending=${state.pending.size}")
+            val groupId = "group:" + Base64.encodeToString(masterKey, Base64.NO_WRAP)
             state.deliver(group.memberAcis.toSet(), { store.saveGroupDelivery(key, it) }) { member, content ->
-                sendContent(member, content, ts, null)
+                sendContent(member, content, ts, null, groupId)
                     .onFailure { SignalDiagnostics.failure("group-recipient", ts, it) }
-                    .onSuccess { Log.i("SignalDelivery", "ts=$ts stage=recipient-accepted") }
             }
             state.content
         }
@@ -117,6 +117,7 @@ class SignalSender(
         recipientAci: String, media: java.io.File, contentType: String?, fileName: String?,
         caption: String, ts: Long,
     ): Result<Unit> = runCatching {
+        signalInfo("SignalAttachments", "stage=send-media bytes=${media.length()} group=false")
         val pointer = SignalAttachments(client.newBuilder().readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .callTimeout(30, java.util.concurrent.TimeUnit.MINUTES).build()).upload(account.authToken(), media, contentType, fileName)
@@ -130,6 +131,9 @@ class SignalSender(
         masterKey: ByteArray, group: SignalGroups.Info, media: java.io.File, contentType: String?,
         fileName: String?, caption: String, ts: Long,
     ): Result<Unit> = runCatching {
+        // Upload runs inside the group-content builder, before any recipient HTTP call, and only
+        // on the first attempt. A retry reuses the saved pointer, so there is no second upload.
+        signalInfo("SignalAttachments", "stage=send-media bytes=${media.length()} group=true")
         var dataMessage: ByteArray? = null
         val deliveredContent = sendGroupContent(masterKey, group, ts, "message") {
             val pointer = SignalAttachments(client.newBuilder()
@@ -273,7 +277,29 @@ class SignalSender(
         paddedContent: ByteArray,
         timestamp: Long,
         excludeDeviceId: Int?,
+        groupExternalId: String? = null,
     ): Result<Unit> = runCatching {
+        store.beginOutgoingGroup(groupExternalId)
+        try {
+            sendContentBody(recipientAci, paddedContent, timestamp, excludeDeviceId)
+        } finally {
+            store.endOutgoingGroup()
+        }
+    }.also { result ->
+        val error = result.exceptionOrNull()
+        signalInfo(
+            "SignalDelivery",
+            "ts=$timestamp stage=recipient result=${if (result.isSuccess) "accepted" else "failed"} " +
+                "error=${error?.javaClass?.simpleName ?: "none"}",
+        )
+    }
+
+    private fun sendContentBody(
+        recipientAci: String,
+        paddedContent: ByteArray,
+        timestamp: Long,
+        excludeDeviceId: Int?,
+    ) {
         store.checkSendCooldown(recipientAci, "messages")
         store.challenge.checkSendingAllowed()
         var refreshDevices = false
@@ -296,7 +322,10 @@ class SignalSender(
                         if (!store.containsSession(address) || !store.loadSession(address).hasSenderChain() ||
                             store.loadSession(address).remoteRegistrationId != d.getInt("registrationId")) {
                             store.deleteSession(address)
-                            SessionBuilder(store, address).process(buildBundle(d, identityKey))
+                            val bundle = buildBundle(d, identityKey)
+                            acceptIdentityOnce(store, address, bundle.identityKey) {
+                                SessionBuilder(store, address).process(bundle)
+                            }
                         }
                     }
                 }
@@ -317,7 +346,7 @@ class SignalSender(
             }
             if (messages.length() == 0) {
                 check(excludeDeviceId != null) { "Recipient has no registered devices" }
-                return@runCatching
+                return
             }
 
             val payload = JSONObject().apply {
@@ -360,8 +389,11 @@ class SignalSender(
                                 for (j in 0 until bundles.length()) {
                                     val device = bundles.getJSONObject(j)
                                     check(device.getInt("deviceId") == newDeviceId)
-                                    SessionBuilder(store, SignalProtocolAddress(recipientAci, newDeviceId))
-                                        .process(buildBundle(device, identity))
+                                    val address = SignalProtocolAddress(recipientAci, newDeviceId)
+                                    val bundle = buildBundle(device, identity)
+                                    acceptIdentityOnce(store, address, bundle.identityKey) {
+                                        SessionBuilder(store, address).process(bundle)
+                                    }
                                 }
                             }
                         }
@@ -378,7 +410,7 @@ class SignalSender(
                 }
                 check(resp.isSuccessful) { "send failed HTTP ${resp.code}: $text" }
             }
-            return@runCatching
+            return
         }
     }
 

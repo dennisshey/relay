@@ -1,6 +1,7 @@
 package com.sidephone.aviary.transport.signal
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -26,25 +27,20 @@ import org.signal.libsignal.protocol.state.impl.InMemorySignalProtocolStore
  * already-linked device keeps its sessions. The PNI store uses [keyPrefix]
  * (`pni.`) in the same file; the two identities must not share prekey ids.
  */
-class AviaryProtocolStore(
-    context: Context,
+class AviaryProtocolStore internal constructor(
+    private val prefs: SharedPreferences,
     identityKeyPair: IdentityKeyPair,
     registrationId: Int,
     private val keyPrefix: String = "",
 ) : InMemorySignalProtocolStore(identityKeyPair, registrationId) {
 
-    private val prefs = run {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context, "aviary_signal_store", masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    constructor(
+        context: Context,
+        identityKeyPair: IdentityKeyPair,
+        registrationId: Int,
+        keyPrefix: String = "",
+    ) : this(encryptedSignalStore(context), identityKeyPair, registrationId, keyPrefix)
 
-    private val pendingGroups = java.util.concurrent.ConcurrentHashMap<String, Long>()
     internal val challenge = SignalChallenge(prefs.getString("verification.challenge", null)) { token ->
         check(prefs.edit().apply {
             if (token == null) remove("verification.challenge") else putString("verification.challenge", token)
@@ -76,10 +72,6 @@ class AviaryProtocolStore(
             runCatching {
                 val bytes = Base64.decode(value as String, Base64.NO_WRAP)
                 when {
-                    logical.startsWith("group-send.") -> {
-                        if (GroupDelivery.decode(bytes).pending.isNotEmpty())
-                            pendingGroups[logical] = logical.split('.')[1].toLong()
-                    }
                     logical.startsWith(PRE) ->
                         super.storePreKey(logical.idAfter(PRE), PreKeyRecord(bytes))
                     logical.startsWith(SIGNED) ->
@@ -118,27 +110,45 @@ class AviaryProtocolStore(
         storeKyberPreKey(keys.lastResortKyberPreKey.id, keys.lastResortKyberPreKey)
         keys.oneTimePreKeys.forEach { storePreKey(it.id, it) }
         keys.oneTimeKyberPreKeys.forEach { storeKyberPreKey(it.id, it) }
-        check(prefs.edit()
-            .putString(prefKey("${META}signedPreKeyId"), keys.signedPreKey.id.toString())
-            .putString(prefKey("${META}lastResortKyberId"), keys.lastResortKyberPreKey.id.toString())
-            .commit()) { "Couldn't persist Signal keys" }
+        commitIdentityMaterialRecords(stringPrefs(), keyPrefix, keys.toSerializedMaterial())
     }
 
-    internal fun loadIdentityMaterial(identity: IdentityKeyPair, registrationId: Int): IdentityKeys? = runCatching {
-        val signedId = meta("signedPreKeyId")?.toIntOrNull() ?: return null
-        val kyberId = meta("lastResortKyberId")?.toIntOrNull() ?: return null
-        fun ids(prefix: String) = prefs.all.keys
-            .filter { it.startsWith(prefKey(prefix)) }
-            .mapNotNull { it.removePrefix(prefKey(prefix)).toIntOrNull() }
-        IdentityKeys(
-            identityKeyPair = identity,
-            registrationId = registrationId,
-            signedPreKey = loadSignedPreKey(signedId),
-            lastResortKyberPreKey = loadKyberPreKey(kyberId),
-            oneTimePreKeys = ids(PRE).map { loadPreKey(it) },
-            oneTimeKyberPreKeys = ids(KYBER).filter { it != kyberId }.map { loadKyberPreKey(it) },
-        )
-    }.getOrNull()
+    internal fun loadIdentityMaterial(identity: IdentityKeyPair, registrationId: Int): IdentityKeys? {
+        val stored = loadIdentityMaterialRecords(stringPrefs(), keyPrefix) ?: return null
+        return runCatching { identityKeysFrom(stored, identity, registrationId) }.getOrNull()
+    }
+
+    internal fun identityKeysFrom(
+        stored: SerializedIdentityMaterial,
+        identity: IdentityKeyPair,
+        registrationId: Int,
+    ): IdentityKeys = IdentityKeys(
+        identityKeyPair = identity,
+        registrationId = registrationId,
+        signedPreKey = SignedPreKeyRecord(stored.signedRecord),
+        lastResortKyberPreKey = KyberPreKeyRecord(stored.lastResortKyberRecord),
+        oneTimePreKeys = stored.oneTimePreKeys.map { (_, bytes) -> PreKeyRecord(bytes) },
+        oneTimeKyberPreKeys = stored.oneTimeKyberPreKeys.map { (_, bytes) -> KyberPreKeyRecord(bytes) },
+    )
+
+    private fun IdentityKeys.toSerializedMaterial() = SerializedIdentityMaterial(
+        signedId = signedPreKey.id,
+        signedRecord = signedPreKey.serialize(),
+        lastResortKyberId = lastResortKyberPreKey.id,
+        lastResortKyberRecord = lastResortKyberPreKey.serialize(),
+        oneTimePreKeys = oneTimePreKeys.map { it.id to it.serialize() },
+        oneTimeKyberPreKeys = oneTimeKyberPreKeys.map { it.id to it.serialize() },
+    )
+
+    private fun stringPrefs(): StringPrefs = object : StringPrefs {
+        override fun keys() = prefs.all.keys
+        override fun get(key: String) = prefs.getString(key, null)
+        override fun putAll(entries: Map<String, String>) {
+            val edit = prefs.edit()
+            entries.forEach { (key, value) -> edit.putString(key, value) }
+            check(edit.commit()) { "Couldn't persist Signal keys" }
+        }
+    }
 
     override fun storePreKey(id: Int, record: PreKeyRecord) {
         super.storePreKey(id, record); put("$PRE$id", record.serialize())
@@ -168,13 +178,58 @@ class AviaryProtocolStore(
         super.deleteSession(address); prefs.edit().remove(prefKey("$SESSION${address.key()}")).apply()
     }
 
+    override fun isTrustedIdentity(
+        address: SignalProtocolAddress,
+        identityKey: IdentityKey,
+        direction: IdentityKeyStore.Direction,
+    ): Boolean = trustedFor(
+        direction == IdentityKeyStore.Direction.SENDING,
+        getIdentity(address)?.serialize(),
+        identityKey.serialize(),
+    )
+
     override fun saveIdentity(
         address: SignalProtocolAddress,
         identityKey: IdentityKey,
     ): IdentityKeyStore.IdentityChange {
         val change = super.saveIdentity(address, identityKey)
         put("$IDENTITY${address.key()}", identityKey.serialize())
+        if (change == IdentityKeyStore.IdentityChange.REPLACED_EXISTING) noteSafetyNumberChanged(address.name)
         return change
+    }
+
+    private val outgoingGroup = ThreadLocal<String?>()
+
+    internal fun beginOutgoingGroup(groupId: String?) { outgoingGroup.set(groupId) }
+    internal fun endOutgoingGroup() { outgoingGroup.remove() }
+
+    /** The ACI string is stored, never logged. */
+    internal fun noteSafetyNumberChanged(aci: String) {
+        if (aci.isBlank()) return
+        val edit = prefs.edit().putString(prefKey("safety.$aci"), "1")
+        outgoingGroup.get()?.let { edit.putString(prefKey("safety-group.$it"), "1") }
+        edit.apply()
+        signalInfo("SignalDelivery", "stage=identity-changed")
+    }
+
+    internal fun hasSafetyWarning(externalId: String): Boolean =
+        if (externalId.startsWith("group:")) prefs.getString(prefKey("safety-group.$externalId"), null) == "1"
+        else prefs.getString(prefKey("safety.$externalId"), null) == "1"
+
+    internal fun savePendingPlaintext(key: String, value: PendingPlaintext) {
+        put("pending-plain.$key", value.encode())
+    }
+
+    internal fun loadPendingPlaintext(key: String): PendingPlaintext? =
+        prefs.getString(prefKey("pending-plain.$key"), null)?.let { encoded ->
+            runCatching { PendingPlaintext.decode(android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP)) }.getOrNull()
+        }
+
+    internal fun hasPendingPlaintext(key: String): Boolean =
+        prefs.getString(prefKey("pending-plain.$key"), null) != null
+
+    internal fun clearPendingPlaintext(key: String) {
+        prefs.edit().remove(prefKey("pending-plain.$key")).apply()
     }
 
     override fun storeSenderKey(
@@ -187,7 +242,9 @@ class AviaryProtocolStore(
     }
 
     private fun put(key: String, bytes: ByteArray) {
-        prefs.edit().putString(prefKey(key), Base64.encodeToString(bytes, Base64.NO_WRAP)).apply()
+        // java.util.Base64 matches Android's NO_WRAP alphabet, and the Android stub used by
+        // JVM unit tests throws on android.util.Base64.
+        prefs.edit().putString(prefKey(key), java.util.Base64.getEncoder().encodeToString(bytes)).apply()
     }
 
     private fun prefKey(key: String) = keyPrefix + key
@@ -201,15 +258,10 @@ class AviaryProtocolStore(
     }
 
     internal fun saveGroupDelivery(key: String, delivery: GroupDelivery) {
-        // Publish pending before persistence so an early receipt cannot hide a partial failure.
-        if (delivery.pending.isNotEmpty()) pendingGroups[key] = key.split('.')[1].toLong()
         check(prefs.edit().putString(key, Base64.encodeToString(delivery.encode(), Base64.NO_WRAP)).commit()) {
             "Couldn't persist group delivery progress"
         }
-        if (delivery.pending.isEmpty()) pendingGroups.remove(key)
     }
-
-    internal fun hasPendingGroup(timestamp: Long): Boolean = pendingGroups.containsValue(timestamp)
 
     // Include the primary device as well as linked devices, including sessions restored at startup.
     @Synchronized
@@ -238,7 +290,6 @@ class AviaryProtocolStore(
     /** Wipe all persisted key/session state (used when re-linking). */
     fun clear() {
         challenge.state.value?.let { challenge.accepted(it) }
-        pendingGroups.clear()
         check(prefs.edit().clear().commit()) { "Couldn't persist Signal keys" }
     }
 
@@ -253,13 +304,35 @@ class AviaryProtocolStore(
     private fun SignalProtocolAddress.key() = "$name.$deviceId"
 
     companion object {
-        private const val PRE = "prekey."
-        private const val SIGNED = "signed."
-        private const val KYBER = "kyber."
+        private const val PRE = PREKEY_PREFIX
+        private const val SIGNED = SIGNED_PREFIX
+        private const val KYBER = KYBER_PREFIX
         private const val SESSION = "session."
         private const val IDENTITY = "identity."
         private const val SENDERKEY = "senderkey."
-        private const val META = "meta."
+        private const val META = META_PREFIX
         private const val PNI_PREFIX = "pni."
+
+        /**
+         * Sending trust used by [isTrustedIdentity]. A changed key is not trusted, so
+         * SessionBuilder throws once; the sender saves it and builds the session again.
+         * Receiving stays trusted so an incoming message is not dropped on the same change.
+         * No stored key is trusted (first use).
+         */
+        internal fun trustedFor(sending: Boolean, stored: ByteArray?, presented: ByteArray): Boolean {
+            if (!sending) return true
+            return stored == null || stored.contentEquals(presented)
+        }
     }
+}
+
+private fun encryptedSignalStore(context: Context): SharedPreferences {
+    val masterKey = MasterKey.Builder(context)
+        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+        .build()
+    return EncryptedSharedPreferences.create(
+        context, "aviary_signal_store", masterKey,
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+    )
 }

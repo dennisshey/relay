@@ -8,6 +8,16 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 
+/**
+ * Some members accepted and some did not. The saved snapshot still lists [pending].
+ * [cause] is set when a pending member hit verification or a rate limit; the message is still sent.
+ */
+internal class GroupPartialDelivery(val pending: Int, cause: Throwable? = null) : Exception(null, cause)
+
+/** A partial group send is shown as sent; only a total failure stays failed. */
+internal fun groupSendSucceeded(error: Throwable?): Boolean =
+    error == null || error is GroupPartialDelivery
+
 /** Persist the exact content and recipient snapshot so retries only send missing copies. */
 internal data class GroupDelivery(
     val content: ByteArray,
@@ -38,11 +48,15 @@ internal data class GroupDelivery(
                 }
             }.awaitAll().filterNotNull()
         }
-        failures.filterIsInstance<SignalVerificationRequired>().firstOrNull()?.let { throw it }
-        failures.filterIsInstance<com.sidephone.aviary.transport.SendDeferredException>()
-            .maxByOrNull { it.retryAt }?.let { throw it }
-        check(failures.isEmpty()) {
-            "Not sent to ${failures.size} group member(s). ${failures.first().message}"
+        if (failures.isNotEmpty()) {
+            val blocking = failures.filterIsInstance<SignalVerificationRequired>().firstOrNull()
+                ?: failures.filterIsInstance<com.sidephone.aviary.transport.SendDeferredException>()
+                    .maxByOrNull { it.retryAt }
+            // One member's failure must not mark the message failed after the server accepted
+            // copies for the others. Pending members stay in the snapshot.
+            if (state.accepted.isNotEmpty()) throw GroupPartialDelivery(state.pending.size, blocking)
+            blocking?.let { throw it }
+            error("Not sent to ${failures.size} group member(s). ${failures.first().message}")
         }
         return state
     }

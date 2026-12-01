@@ -12,6 +12,7 @@ import com.sidephone.aviary.data.UnifiedRepository
 import com.sidephone.aviary.transport.MessageTransport
 import com.sidephone.aviary.transport.TransportStatus
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -161,6 +162,12 @@ class SignalTransport(
 
     fun isRegistered(): Boolean = account.isRegistered
 
+    /** Banner copy for a thread whose safety number changed. Null when this thread is unaffected. */
+    fun safetyNumberWarning(externalId: String): String? {
+        if (!account.isRegistered) return null
+        return if (store.hasSafetyWarning(externalId)) "Safety number changed" else null
+    }
+
     override suspend fun sendText(
         conversation: ConversationEntity, body: String, replyTo: MessageEntity?,
     ): Result<Unit> = deliver(conversation, recordBody = body, wireBody = body, replyTo = replyTo)
@@ -251,11 +258,17 @@ class SignalTransport(
             } else {
                 sender.sendDirect(conversation.externalId, wireBody, ts, quote, mentions)
             }
-            repo.setStatusByExternal(
-                ID, externalId,
-                if (sent.isSuccess) MessageStatus.SENT else MessageStatus.FAILED,
-            )
-            sent.onFailure { SignalDiagnostics.failure("send-result", ts, it) }
+            finishGroupSend(conversation, externalId, ts, sent) {
+                val again = SignalSender(store, account, SignalTrust.okHttpClient(context))
+                if (conversation.externalId.startsWith("group:")) {
+                    val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
+                    val group = SignalGroups(SignalTrust.okHttpClient(context))
+                        .fetch(account.authToken(), account.aci!!, account.pni!!, masterKey)
+                    again.sendGroup(masterKey, group, wireBody, ts, quote, mentions)
+                } else {
+                    sent
+                }
+            }
         }
     }
 
@@ -384,8 +397,16 @@ class SignalTransport(
             } else {
                 sender.sendMediaDirect(conversation.externalId, localFile, contentType, fileName, caption, ts)
             }
-            repo.setStatusByExternal(ID, externalId, if (sent.isSuccess) MessageStatus.SENT else MessageStatus.FAILED)
-            sent
+            finishGroupSend(conversation, externalId, ts, sent) {
+                if (!conversation.externalId.startsWith("group:")) sent
+                else {
+                    val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
+                    val group = SignalGroups(SignalTrust.okHttpClient(context))
+                        .fetch(account.authToken(), account.aci!!, account.pni!!, masterKey)
+                    SignalSender(store, account, SignalTrust.okHttpClient(context))
+                        .sendMediaGroup(masterKey, group, localFile, contentType, fileName, caption, ts)
+                }
+            }
         }
     }
 
@@ -470,9 +491,62 @@ class SignalTransport(
                     else sender.sendGroup(masterKey!!, group, message.body, ts, null)
                 else -> sender.sendDirect(conversation.externalId, message.body, ts, null)
             }
-            repo.setStatusByExternal(ID, externalId, if (sent.isSuccess) MessageStatus.SENT else MessageStatus.FAILED)
-            sent
+            finishGroupSend(conversation, externalId, ts, sent) {
+                if (!isGroup) sent
+                else if (media != null) sender.sendMediaGroup(masterKey!!, group!!, media, message.mediaType, null, message.body, ts)
+                else sender.sendGroup(masterKey!!, group!!, message.body, ts, null)
+            }
         }
+    }
+
+    /**
+     * Eight of nine group members accepting is a sent message. The remaining member stays in the
+     * saved group-delivery snapshot and is tried again without flipping the bubble back to failed.
+     */
+    private suspend fun finishGroupSend(
+        conversation: ConversationEntity,
+        externalId: String,
+        ts: Long,
+        sent: Result<Unit>,
+        retry: suspend () -> Result<Unit>,
+    ): Result<Unit> {
+        val error = sent.exceptionOrNull()
+        val ok = groupSendSucceeded(error)
+        val next = repo.inTransaction {
+            val current = repo.statusByExternal(ID, externalId)
+            val updated = statusAfterSend(current, ok)
+            if (updated != current) repo.setStatusByExternal(ID, externalId, updated)
+            updated
+        }
+        val pending = (error as? GroupPartialDelivery)?.pending ?: 0
+        signalInfo(
+            "SignalDelivery",
+            "ts=$ts stage=status status=$next pending=$pending error=${error?.javaClass?.simpleName ?: "none"}",
+        )
+        if (!ok && error != null) SignalDiagnostics.failure("send-result", ts, error)
+        // A captcha has to be solved before another attempt. A rate limit waits out its deadline.
+        // Any other pending member is tried again without flipping the bubble back to failed.
+        if (error is GroupPartialDelivery && error.cause !is SignalVerificationRequired) {
+            val rateLimit = error.cause as? com.sidephone.aviary.transport.SendDeferredException
+            scope.launch {
+                repeat(3) { attempt ->
+                    val wait = if (attempt == 0 && rateLimit != null) {
+                        (rateLimit.retryAt - System.currentTimeMillis()).coerceIn(2_000L, 300_000L)
+                    } else {
+                        2_000L
+                    }
+                    delay(wait)
+                    val again = runCatching { withContext(Dispatchers.IO) { retry().getOrThrow() } }
+                    val still = again.exceptionOrNull() is GroupPartialDelivery
+                    signalInfo(
+                        "SignalDelivery",
+                        "ts=$ts stage=group-pending-retry ok=${again.isSuccess} partial=$still",
+                    )
+                    if (!still) return@launch
+                }
+            }
+        }
+        return if (ok) Result.success(Unit) else sent
     }
 
     fun beginLinking() {

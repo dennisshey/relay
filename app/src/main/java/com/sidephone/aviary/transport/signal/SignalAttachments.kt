@@ -111,11 +111,13 @@ class SignalAttachments(private val client: OkHttpClient) {
             // has to be the ciphertext size. Omitting it is a 400; passing the plaintext
             // size rejects the upload because the IV, padding, and MAC make it larger.
             val uploadLength = file.length()
+            signalInfo(TAG, "stage=upload-start bytes=${media.length()} ciphertext=$uploadLength")
 
             val formReq = Request.Builder()
                 .url("$chatBaseUrl/v4/attachments/form/upload?uploadLength=$uploadLength")
                 .header("Authorization", "Basic $authToken").get().build()
             val form = client.newCall(formReq).execute().use { resp ->
+                signalInfo(TAG, "stage=upload-form http=${resp.code}")
                 check(resp.isSuccessful) { "Attachment upload form HTTP ${resp.code}" }
                 JSONObject(resp.body?.string() ?: error("Empty upload form"))
             }
@@ -125,6 +127,7 @@ class SignalAttachments(private val client: OkHttpClient) {
             val headers = form.getJSONObject("headers")
 
             uploadBytes(cdn, signedUploadLocation, headers, file)
+            signalInfo(TAG, "stage=pointer-attached bytes=${media.length()} cdn=$cdn")
 
             // 3. Build the AttachmentPointer.
             MiniProto.Writer()
@@ -164,7 +167,10 @@ class SignalAttachments(private val client: OkHttpClient) {
         val put = Request.Builder().url(location)
             .put(file.asRequestBody("application/octet-stream".toMediaType()))
             .header("Content-Range", "bytes 0-${file.length() - 1}/${file.length()}").build()
-        client.newCall(put).execute().use { check(it.isSuccessful) { "Attachment upload HTTP ${it.code}" } }
+        client.newCall(put).execute().use {
+            signalInfo(TAG, "stage=upload-status cdn=2 http=${it.code}")
+            check(it.isSuccessful) { "Attachment upload HTTP ${it.code}" }
+        }
     }
 
     /**
@@ -195,7 +201,10 @@ class SignalAttachments(private val client: OkHttpClient) {
             .header("Content-Type", "application/offset+octet-stream")
             .patch(file.asRequestBody("application/offset+octet-stream".toMediaType()))
             .build()
-        client.newCall(patch).execute().use { check(it.isSuccessful) { "Attachment upload HTTP ${it.code}" } }
+        client.newCall(patch).execute().use {
+            signalInfo(TAG, "stage=upload-status cdn=3 http=${it.code}")
+            check(it.isSuccessful) { "Attachment upload HTTP ${it.code}" }
+        }
     }
 
     private fun uploadOffset(url: String, headers: JSONObject): Long = runCatching {

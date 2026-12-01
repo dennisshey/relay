@@ -91,12 +91,16 @@ class SignalReceiver(
         val identity = account.identity(SignalAccount.KIND_PNI) ?: return
         val action = pniRepairAction(pni.hasSignedPreKey(), pni.meta(PNI_REPAIR_UPLOADED) == "1")
         if (action == PniRepairAction.NONE) return
-        val keys = when (action) {
-            PniRepairAction.GENERATE -> IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
-            PniRepairAction.UPLOAD_STORED -> pni.loadIdentityMaterial(identity, account.pniRegistrationId)
-                ?: IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
-            PniRepairAction.NONE -> return
-        }
+        val keys = keysForPniRepair(
+            action,
+            if (action == PniRepairAction.UPLOAD_STORED) {
+                pni.loadIdentityMaterial(identity, account.pniRegistrationId)
+            } else {
+                null
+            },
+        ) {
+            IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
+        } ?: return
         SignalApi(SignalTrust.okHttpClient(context)).uploadIdentityKeys(account.authToken(), "pni", keys)
         pni.putMeta(PNI_REPAIR_UPLOADED, "1")
         Log.i(TAG, "pni prekeys restored")
@@ -275,11 +279,44 @@ class SignalReceiver(
         val requestId = MiniProto.varintField(request, 4) ?: 0
 
         if (path == "/api/v1/message" && body != null) {
-            runCatching { processEnvelope(body) }
-                .onFailure { Log.w(TAG, "envelope processing failed", it) }
+            val key = envelopeAttemptKey(body)
+            var duplicate = false
+            var savedPlaintext = false
+            val failed = try {
+                processEnvelope(body)
+                false
+            } catch (e: DuplicateMessageException) {
+                savedPlaintext = hasSavedPlaintext(key)
+                if (savedPlaintext) true else { duplicate = true; false }
+            } catch (e: ProtocolDuplicateMessageException) {
+                savedPlaintext = hasSavedPlaintext(key)
+                if (savedPlaintext) true else { duplicate = true; false }
+            } catch (e: Exception) {
+                savedPlaintext = hasSavedPlaintext(key)
+                // Class name only: libsignal messages can echo key material.
+                Log.w(TAG, "envelope processing failed (${e.javaClass.simpleName})")
+                true
+            }
+            val attempts = if (failed) {
+                envelopeAttempts.merge(key, 1) { left, right -> left + right } ?: 1
+            } else {
+                envelopeAttempts.remove(key)
+                0
+            }
+            val fate = envelopeFate(failed, duplicate, attempts, savedPlaintext)
+            if (dropSavedPlaintext(fate)) {
+                // Includes the attempt that gives up. Otherwise the decrypted body stays in prefs
+                // after the server has deleted the envelope.
+                store.clearPendingPlaintext(key)
+                pniStore?.clearPendingPlaintext(key)
+            } else {
+                Log.i(TAG, "envelope retained for redelivery attempt=$attempts")
+            }
+            ackRequest(ws, requestId, websocketStatus(fate))
+        } else {
+            // Keepalive responses and empty-queue markers are not envelopes.
+            ackRequest(ws, requestId, 200)
         }
-        // Always ack so the server dequeues (empty-queue markers included).
-        ackRequest(ws, requestId)
     }
 
     private suspend fun processEnvelope(envelopeBytes: ByteArray) {
@@ -287,7 +324,8 @@ class SignalReceiver(
         val type = MiniProto.varintField(env, 1)?.toInt() ?: return
         // Server delivery receipt: no content; clientTimestamp (5) is our message's ts.
         if (type == TYPE_RECEIPT) {
-            MiniProto.varintField(env, 5)?.let { if (!store.hasPendingGroup(it)) repo.markDelivered(SignalTransport.ID, "out:$it") }
+            // Server receipt. A still-pending group member must not hide that someone already got it.
+            MiniProto.varintField(env, 5)?.let { noteReceipt(it, read = false) }
             return
         }
         val content = MiniProto.bytesField(env, 8) ?: return
@@ -325,8 +363,17 @@ class SignalReceiver(
         var senderE164: String? = null
         var sender: String? = sourceServiceId
         var senderDevice = sourceDevice
+        val attemptKey = envelopeAttemptKey(envelopeBytes)
+        val savedPlaintext = activeStore.loadPendingPlaintext(attemptKey)
 
-        val plaintext: ByteArray = try {
+        val plaintext: ByteArray = if (savedPlaintext != null) {
+            // The ratchet already moved on the first attempt. Resume the saved content
+            // instead of decrypting again and treating the redelivery as a duplicate.
+            sender = savedPlaintext.sender.ifBlank { null }
+            senderE164 = savedPlaintext.e164.ifBlank { null }
+            senderDevice = savedPlaintext.device
+            savedPlaintext.bytes
+        } else try {
             synchronized(activeStore) { when (type) {
                 TYPE_DOUBLE_RATCHET -> {
                     val addr = SignalProtocolAddress(sourceServiceId ?: return, sourceDevice)
@@ -352,7 +399,15 @@ class SignalReceiver(
             maybeSendRetryReceipt(type, content, sourceServiceId, sourceDevice, sentTimestamp, e)
             throw e
         }
+        if (savedPlaintext == null) {
+            activeStore.savePendingPlaintext(
+                attemptKey,
+                PendingPlaintext(sender.orEmpty(), senderDevice, senderE164.orEmpty(), plaintext),
+            )
+        }
 
+        var processingFailed = false
+        try {
         val senderAci = sender ?: return
         val senderAddress = SignalProtocolAddress(senderAci, senderDevice)
         val contentProto = MiniProto.parse(stripPadding(plaintext))
@@ -363,10 +418,8 @@ class SignalReceiver(
             val type = MiniProto.varintField(rm, 1) ?: 0L
             val timestamps = rm.filter { it.number == 2 }.mapNotNull { it.varint }
             when (type) {
-                0L -> timestamps.forEach { if (!store.hasPendingGroup(it)) repo.markDelivered(SignalTransport.ID, "out:$it") } // DELIVERY
-                1L -> timestamps.forEach { // READ
-                    if (!store.hasPendingGroup(it)) repo.advanceStatusByExternal(SignalTransport.ID, "out:$it", MessageStatus.READ)
-                }
+                0L -> timestamps.forEach { noteReceipt(it, read = false) } // DELIVERY
+                1L -> timestamps.forEach { noteReceipt(it, read = true) } // READ
             }
             return
         }
@@ -446,6 +499,12 @@ class SignalReceiver(
 
         val dataMessage = MiniProto.bytesField(contentProto, 1) ?: return // Content.dataMessage
         processDataMessage(dataMessage, senderAci, senderE164, false, null, serverTimestamp)
+        } catch (e: Exception) {
+            processingFailed = true
+            throw e
+        } finally {
+            if (!processingFailed) activeStore.clearPendingPlaintext(attemptKey)
+        }
     }
 
     /**
@@ -829,9 +888,32 @@ class SignalReceiver(
     private val retriedEnvelopes = java.util.Collections.newSetFromMap(
         java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     )
+    // How many times this process has failed the same server envelope. Reset when it is acknowledged.
+    private val envelopeAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
-    private fun ackRequest(ws: WebSocket, requestId: Long) {
-        val response = MiniProto.Writer().varint(1, requestId).varint(2, 200).string(3, "OK").toByteArray()
+    /** Map a delivery or read receipt onto the outgoing row `out:<timestamp>`. */
+    private suspend fun noteReceipt(timestamp: Long, read: Boolean) {
+        val externalId = "out:$timestamp"
+        val (current, next) = repo.inTransaction {
+            val current = repo.statusByExternal(SignalTransport.ID, externalId)
+            val next = statusAfterReceipt(current, read)
+            if (next != null) repo.setStatusByExternal(SignalTransport.ID, externalId, next)
+            current to next
+        }
+        signalInfo(
+            "SignalReceiver",
+            "ts=$timestamp stage=receipt kind=${if (read) "read" else "delivery"} " +
+                "matched=${current != null} status=${next ?: current ?: "none"}",
+        )
+    }
+
+    private fun hasSavedPlaintext(key: String): Boolean =
+        store.hasPendingPlaintext(key) || pniStore?.hasPendingPlaintext(key) == true
+
+    private fun ackRequest(ws: WebSocket, requestId: Long, status: Int) {
+        val response = MiniProto.Writer().varint(1, requestId).varint(2, status.toLong())
+            .string(3, if (status in 200..299) "OK" else "retry")
+            .toByteArray()
         ws.send(MiniProto.Writer().varint(1, 2).bytes(3, response).toByteArray().toByteString())
     }
 
