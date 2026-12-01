@@ -100,9 +100,7 @@ jobs:
             adb install -r -t app/build/outputs/apk/release/app-release.apk
             adb shell am start -W -n com.sidephone.aviary/.MainActivity
             sleep 5
-            pid=$(adb shell pidof com.sidephone.aviary | tr -d '\r')
-            test -n "$pid"
-            echo "launched pid=$pid"
+            pid=$(adb shell pidof com.sidephone.aviary | tr -d '\r'); echo "launched pid=$pid"; test -n "$pid"
 
       - name: Restore arm64 release APK
         if: always()
