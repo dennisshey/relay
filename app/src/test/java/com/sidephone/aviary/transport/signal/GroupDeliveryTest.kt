@@ -1,5 +1,6 @@
 package com.sidephone.aviary.transport.signal
 
+import com.sidephone.aviary.data.MessageStatus
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -12,8 +13,21 @@ class GroupDeliveryTest {
                 if (member == "accepted") Result.success(Unit) else Result.failure(SignalVerificationRequired())
             }
         }.exceptionOrNull()
-        assertTrue(error is SignalVerificationRequired)
+        assertTrue(error is GroupPartialDelivery)
+        assertTrue(groupSendSucceeded(error))
+        assertTrue(error?.cause is SignalVerificationRequired)
+        assertEquals(MessageStatus.SENT, statusAfterSend(MessageStatus.PENDING, groupSendSucceeded(error)))
         assertEquals(setOf("challenged"), GroupDelivery.decode(disk).pending)
+    }
+
+    @Test fun captchaWithNobodyAcceptedStillFailsTheSend() {
+        val original = GroupDelivery(byteArrayOf(1), setOf("a"))
+        val error = runCatching {
+            original.deliver(original.recipients, {}) { _, _ -> Result.failure(SignalVerificationRequired()) }
+        }.exceptionOrNull()
+        assertTrue(error is SignalVerificationRequired)
+        assertFalse(groupSendSucceeded(error))
+        assertEquals(MessageStatus.FAILED, statusAfterSend(MessageStatus.PENDING, serverAccepted = false))
     }
 
     @Test fun rateLimitedMemberKeepsProgressAndDefersWithoutLosingRetryDeadline() {
@@ -25,7 +39,12 @@ class GroupDeliveryTest {
                 else Result.failure(com.sidephone.aviary.transport.SendDeferredException(if (member == "b") 100L else 200L))
             }
         }.exceptionOrNull()
-        assertEquals(200L, (failure as com.sidephone.aviary.transport.SendDeferredException).retryAt)
+        assertTrue(failure is GroupPartialDelivery)
+        assertTrue(groupSendSucceeded(failure))
+        assertEquals(
+            200L,
+            (failure?.cause as com.sidephone.aviary.transport.SendDeferredException).retryAt,
+        )
         val restored = GroupDelivery.decode(disk)
         assertEquals(setOf("a"), restored.accepted)
         val retried = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()

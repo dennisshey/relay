@@ -1,6 +1,7 @@
 package com.sidephone.aviary.transport.signal
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -26,25 +27,20 @@ import org.signal.libsignal.protocol.state.impl.InMemorySignalProtocolStore
  * already-linked device keeps its sessions. The PNI store uses [keyPrefix]
  * (`pni.`) in the same file; the two identities must not share prekey ids.
  */
-class AviaryProtocolStore(
-    context: Context,
+class AviaryProtocolStore internal constructor(
+    private val prefs: SharedPreferences,
     identityKeyPair: IdentityKeyPair,
     registrationId: Int,
     private val keyPrefix: String = "",
 ) : InMemorySignalProtocolStore(identityKeyPair, registrationId) {
 
-    private val prefs = run {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context, "aviary_signal_store", masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    constructor(
+        context: Context,
+        identityKeyPair: IdentityKeyPair,
+        registrationId: Int,
+        keyPrefix: String = "",
+    ) : this(encryptedSignalStore(context), identityKeyPair, registrationId, keyPrefix)
 
-    private val pendingGroups = java.util.concurrent.ConcurrentHashMap<String, Long>()
     internal val challenge = SignalChallenge(prefs.getString("verification.challenge", null)) { token ->
         check(prefs.edit().apply {
             if (token == null) remove("verification.challenge") else putString("verification.challenge", token)
@@ -76,10 +72,6 @@ class AviaryProtocolStore(
             runCatching {
                 val bytes = Base64.decode(value as String, Base64.NO_WRAP)
                 when {
-                    logical.startsWith("group-send.") -> {
-                        if (GroupDelivery.decode(bytes).pending.isNotEmpty())
-                            pendingGroups[logical] = logical.split('.')[1].toLong()
-                    }
                     logical.startsWith(PRE) ->
                         super.storePreKey(logical.idAfter(PRE), PreKeyRecord(bytes))
                     logical.startsWith(SIGNED) ->
@@ -250,7 +242,9 @@ class AviaryProtocolStore(
     }
 
     private fun put(key: String, bytes: ByteArray) {
-        prefs.edit().putString(prefKey(key), Base64.encodeToString(bytes, Base64.NO_WRAP)).apply()
+        // java.util.Base64 matches Android's NO_WRAP alphabet, and the Android stub used by
+        // JVM unit tests throws on android.util.Base64.
+        prefs.edit().putString(prefKey(key), java.util.Base64.getEncoder().encodeToString(bytes)).apply()
     }
 
     private fun prefKey(key: String) = keyPrefix + key
@@ -264,15 +258,10 @@ class AviaryProtocolStore(
     }
 
     internal fun saveGroupDelivery(key: String, delivery: GroupDelivery) {
-        // Publish pending before persistence so an early receipt cannot hide a partial failure.
-        if (delivery.pending.isNotEmpty()) pendingGroups[key] = key.split('.')[1].toLong()
         check(prefs.edit().putString(key, Base64.encodeToString(delivery.encode(), Base64.NO_WRAP)).commit()) {
             "Couldn't persist group delivery progress"
         }
-        if (delivery.pending.isEmpty()) pendingGroups.remove(key)
     }
-
-    internal fun hasPendingGroup(timestamp: Long): Boolean = pendingGroups.containsValue(timestamp)
 
     // Include the primary device as well as linked devices, including sessions restored at startup.
     @Synchronized
@@ -301,7 +290,6 @@ class AviaryProtocolStore(
     /** Wipe all persisted key/session state (used when re-linking). */
     fun clear() {
         challenge.state.value?.let { challenge.accepted(it) }
-        pendingGroups.clear()
         check(prefs.edit().clear().commit()) { "Couldn't persist Signal keys" }
     }
 
@@ -336,4 +324,15 @@ class AviaryProtocolStore(
             return stored == null || stored.contentEquals(presented)
         }
     }
+}
+
+private fun encryptedSignalStore(context: Context): SharedPreferences {
+    val masterKey = MasterKey.Builder(context)
+        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+        .build()
+    return EncryptedSharedPreferences.create(
+        context, "aviary_signal_store", masterKey,
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+    )
 }

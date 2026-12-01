@@ -512,15 +512,36 @@ class SignalTransport(
     ): Result<Unit> {
         val error = sent.exceptionOrNull()
         val ok = groupSendSucceeded(error)
-        repo.setStatusByExternal(ID, externalId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
+        val next = repo.inTransaction {
+            val current = repo.statusByExternal(ID, externalId)
+            val updated = statusAfterSend(current, ok)
+            if (updated != current) repo.setStatusByExternal(ID, externalId, updated)
+            updated
+        }
+        val pending = (error as? GroupPartialDelivery)?.pending ?: 0
+        signalInfo(
+            "SignalDelivery",
+            "ts=$ts stage=status status=$next pending=$pending error=${error?.javaClass?.simpleName ?: "none"}",
+        )
         if (!ok && error != null) SignalDiagnostics.failure("send-result", ts, error)
-        if (error is GroupPartialDelivery) {
+        // A captcha has to be solved before another attempt. A rate limit waits out its deadline.
+        // Any other pending member is tried again without flipping the bubble back to failed.
+        if (error is GroupPartialDelivery && error.cause !is SignalVerificationRequired) {
+            val rateLimit = error.cause as? com.sidephone.aviary.transport.SendDeferredException
             scope.launch {
-                repeat(3) {
-                    delay(2_000)
+                repeat(3) { attempt ->
+                    val wait = if (attempt == 0 && rateLimit != null) {
+                        (rateLimit.retryAt - System.currentTimeMillis()).coerceIn(2_000L, 300_000L)
+                    } else {
+                        2_000L
+                    }
+                    delay(wait)
                     val again = runCatching { withContext(Dispatchers.IO) { retry().getOrThrow() } }
                     val still = again.exceptionOrNull() is GroupPartialDelivery
-                    Log.i("SignalDelivery", "ts=$ts stage=group-pending-retry ok=${again.isSuccess} partial=$still")
+                    signalInfo(
+                        "SignalDelivery",
+                        "ts=$ts stage=group-pending-retry ok=${again.isSuccess} partial=$still",
+                    )
                     if (!still) return@launch
                 }
             }

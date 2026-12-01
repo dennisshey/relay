@@ -8,8 +8,11 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 
-/** Some members accepted and some did not. The saved snapshot still lists [pending]. */
-internal class GroupPartialDelivery(val pending: Int) : Exception()
+/**
+ * Some members accepted and some did not. The saved snapshot still lists [pending].
+ * [cause] is set when a pending member hit verification or a rate limit; the message is still sent.
+ */
+internal class GroupPartialDelivery(val pending: Int, cause: Throwable? = null) : Exception(null, cause)
 
 /** A partial group send is shown as sent; only a total failure stays failed. */
 internal fun groupSendSucceeded(error: Throwable?): Boolean =
@@ -45,13 +48,14 @@ internal data class GroupDelivery(
                 }
             }.awaitAll().filterNotNull()
         }
-        failures.filterIsInstance<SignalVerificationRequired>().firstOrNull()?.let { throw it }
-        failures.filterIsInstance<com.sidephone.aviary.transport.SendDeferredException>()
-            .maxByOrNull { it.retryAt }?.let { throw it }
         if (failures.isNotEmpty()) {
-            // Members who already accepted stay accepted. The caller shows the message as sent
-            // and retries only [pending], instead of failing the whole group.
-            if (state.accepted.isNotEmpty()) throw GroupPartialDelivery(state.pending.size)
+            val blocking = failures.filterIsInstance<SignalVerificationRequired>().firstOrNull()
+                ?: failures.filterIsInstance<com.sidephone.aviary.transport.SendDeferredException>()
+                    .maxByOrNull { it.retryAt }
+            // One member's failure must not mark the message failed after the server accepted
+            // copies for the others. Pending members stay in the snapshot.
+            if (state.accepted.isNotEmpty()) throw GroupPartialDelivery(state.pending.size, blocking)
+            blocking?.let { throw it }
             error("Not sent to ${failures.size} group member(s). ${failures.first().message}")
         }
         return state

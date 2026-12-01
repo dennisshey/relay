@@ -324,7 +324,8 @@ class SignalReceiver(
         val type = MiniProto.varintField(env, 1)?.toInt() ?: return
         // Server delivery receipt: no content; clientTimestamp (5) is our message's ts.
         if (type == TYPE_RECEIPT) {
-            MiniProto.varintField(env, 5)?.let { if (!store.hasPendingGroup(it)) repo.markDelivered(SignalTransport.ID, "out:$it") }
+            // Server receipt. A still-pending group member must not hide that someone already got it.
+            MiniProto.varintField(env, 5)?.let { noteReceipt(it, read = false) }
             return
         }
         val content = MiniProto.bytesField(env, 8) ?: return
@@ -417,10 +418,8 @@ class SignalReceiver(
             val type = MiniProto.varintField(rm, 1) ?: 0L
             val timestamps = rm.filter { it.number == 2 }.mapNotNull { it.varint }
             when (type) {
-                0L -> timestamps.forEach { if (!store.hasPendingGroup(it)) repo.markDelivered(SignalTransport.ID, "out:$it") } // DELIVERY
-                1L -> timestamps.forEach { // READ
-                    if (!store.hasPendingGroup(it)) repo.advanceStatusByExternal(SignalTransport.ID, "out:$it", MessageStatus.READ)
-                }
+                0L -> timestamps.forEach { noteReceipt(it, read = false) } // DELIVERY
+                1L -> timestamps.forEach { noteReceipt(it, read = true) } // READ
             }
             return
         }
@@ -891,6 +890,22 @@ class SignalReceiver(
     )
     // How many times this process has failed the same server envelope. Reset when it is acknowledged.
     private val envelopeAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    /** Map a delivery or read receipt onto the outgoing row `out:<timestamp>`. */
+    private suspend fun noteReceipt(timestamp: Long, read: Boolean) {
+        val externalId = "out:$timestamp"
+        val (current, next) = repo.inTransaction {
+            val current = repo.statusByExternal(SignalTransport.ID, externalId)
+            val next = statusAfterReceipt(current, read)
+            if (next != null) repo.setStatusByExternal(SignalTransport.ID, externalId, next)
+            current to next
+        }
+        signalInfo(
+            "SignalReceiver",
+            "ts=$timestamp stage=receipt kind=${if (read) "read" else "delivery"} " +
+                "matched=${current != null} status=${next ?: current ?: "none"}",
+        )
+    }
 
     private fun hasSavedPlaintext(key: String): Boolean =
         store.hasPendingPlaintext(key) || pniStore?.hasPendingPlaintext(key) == true

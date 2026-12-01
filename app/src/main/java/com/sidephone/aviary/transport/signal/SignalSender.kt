@@ -9,7 +9,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.signal.libsignal.protocol.IdentityKey
-import org.signal.libsignal.protocol.UntrustedIdentityException
 import org.signal.libsignal.protocol.SessionBuilder
 import org.signal.libsignal.protocol.SessionCipher
 import org.signal.libsignal.protocol.SignalProtocolAddress
@@ -108,7 +107,6 @@ class SignalSender(
             state.deliver(group.memberAcis.toSet(), { store.saveGroupDelivery(key, it) }) { member, content ->
                 sendContent(member, content, ts, null, groupId)
                     .onFailure { SignalDiagnostics.failure("group-recipient", ts, it) }
-                    .onSuccess { Log.i("SignalDelivery", "ts=$ts stage=recipient-accepted") }
             }
             state.content
         }
@@ -287,6 +285,13 @@ class SignalSender(
         } finally {
             store.endOutgoingGroup()
         }
+    }.also { result ->
+        val error = result.exceptionOrNull()
+        signalInfo(
+            "SignalDelivery",
+            "ts=$timestamp stage=recipient result=${if (result.isSuccess) "accepted" else "failed"} " +
+                "error=${error?.javaClass?.simpleName ?: "none"}",
+        )
     }
 
     private fun sendContentBody(
@@ -317,7 +322,10 @@ class SignalSender(
                         if (!store.containsSession(address) || !store.loadSession(address).hasSenderChain() ||
                             store.loadSession(address).remoteRegistrationId != d.getInt("registrationId")) {
                             store.deleteSession(address)
-                            acceptIdentityOnce(address, buildBundle(d, identityKey))
+                            val bundle = buildBundle(d, identityKey)
+                            acceptIdentityOnce(store, address, bundle.identityKey) {
+                                SessionBuilder(store, address).process(bundle)
+                            }
                         }
                     }
                 }
@@ -381,10 +389,11 @@ class SignalSender(
                                 for (j in 0 until bundles.length()) {
                                     val device = bundles.getJSONObject(j)
                                     check(device.getInt("deviceId") == newDeviceId)
-                                    acceptIdentityOnce(
-                                        SignalProtocolAddress(recipientAci, newDeviceId),
-                                        buildBundle(device, identity),
-                                    )
+                                    val address = SignalProtocolAddress(recipientAci, newDeviceId)
+                                    val bundle = buildBundle(device, identity)
+                                    acceptIdentityOnce(store, address, bundle.identityKey) {
+                                        SessionBuilder(store, address).process(bundle)
+                                    }
                                 }
                             }
                         }
@@ -402,29 +411,6 @@ class SignalSender(
                 check(resp.isSuccessful) { "send failed HTTP ${resp.code}: $text" }
             }
             return
-        }
-    }
-
-    /**
-     * SessionBuilder rejects a changed identity key before saving it, so every retry threw the
-     * same UntrustedIdentityException. Accept the new key once, record the safety-number warning,
-     * and build the session a second time. A second rejection is returned to the caller.
-     */
-    private fun acceptIdentityOnce(address: SignalProtocolAddress, bundle: PreKeyBundle) {
-        var untrusted: org.signal.libsignal.protocol.IdentityKey? = null
-        acceptChangedIdentityOnce(
-            accept = {
-                val key = untrusted
-                if (key != null) store.saveIdentity(address, key)
-                else store.noteSafetyNumberChanged(address.name)
-            },
-        ) {
-            try {
-                SessionBuilder(store, address).process(bundle)
-            } catch (e: UntrustedIdentityException) {
-                untrusted = e.untrustedIdentity
-                throw e
-            }
         }
     }
 
