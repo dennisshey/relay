@@ -45,8 +45,8 @@ import java.util.concurrent.atomic.AtomicLong
  * sender), and writes message bodies into the unified inbox. Decryption state lives
  * in [AviaryProtocolStore]; nothing leaves the phone.
  *
- * Scope note: handles 1:1 text DataMessages to our ACI. Groups, attachments, sync
- * messages, and PNI-addressed messages are future work.
+ * Envelopes addressed to our phone-number identity (PNI) are decrypted with [pniStore].
+ * People who only have our number encrypt to that identity; the ACI store cannot open them.
  */
 class SignalReceiver(
     private val context: Context,
@@ -57,6 +57,7 @@ class SignalReceiver(
     private val avatarStore: com.sidephone.aviary.data.AvatarStore,
     private val mediaStore: com.sidephone.aviary.data.MediaStore,
     private val store: AviaryProtocolStore,
+    private val pniStore: AviaryProtocolStore?,
     private val onConnected: (Boolean) -> Unit,
 ) {
     private val certificateValidator = CertificateValidator(TRUST_ROOTS.map {
@@ -72,7 +73,33 @@ class SignalReceiver(
 
     fun start() {
         stopped = false
-        connect()
+        // Replace discarded PNI private keys before the socket can ack an envelope we cannot open.
+        scope.launch(Dispatchers.IO) {
+            runCatching { repairPniPreKeys() }
+                .onFailure { Log.w(TAG, "pni prekey repair failed (${it.javaClass.simpleName})") }
+            if (!stopped) connect()
+        }
+    }
+
+    /**
+     * Linking uploads PNI prekeys and, before they were persisted, threw the private halves away.
+     * Those envelopes then fail decryption and are acked, so that sender never shows up. Mint one
+     * replacement set, remember it, and upload that same set (a retry must not mint a second).
+     */
+    private fun repairPniPreKeys() {
+        val pni = pniStore ?: return
+        val identity = account.identity(SignalAccount.KIND_PNI) ?: return
+        val action = pniRepairAction(pni.hasSignedPreKey(), pni.meta(PNI_REPAIR_UPLOADED) == "1")
+        if (action == PniRepairAction.NONE) return
+        val keys = when (action) {
+            PniRepairAction.GENERATE -> IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
+            PniRepairAction.UPLOAD_STORED -> pni.loadIdentityMaterial(identity, account.pniRegistrationId)
+                ?: IdentityKeys.generate(identity).also { pni.commitIdentityMaterial(it) }
+            PniRepairAction.NONE -> return
+        }
+        SignalApi(SignalTrust.okHttpClient(context)).uploadIdentityKeys(account.authToken(), "pni", keys)
+        pni.putMeta(PNI_REPAIR_UPLOADED, "1")
+        Log.i(TAG, "pni prekeys restored")
     }
 
     @Synchronized
@@ -265,33 +292,53 @@ class SignalReceiver(
         }
         val content = MiniProto.bytesField(env, 8) ?: return
         // Source is the string field (11) or, on modern envelopes, the binary field (19).
-        val sourceServiceId = MiniProto.stringField(env, 11)
-            ?: MiniProto.bytesField(env, 19)?.let {
-                runCatching { ServiceId.parseFromBinary(it).rawUUID.toString() }.getOrNull()
-            }
+        // Binary keeps the ACI/PNI kind; a UUID string alone does not.
+        val source = parseSignalServiceId(MiniProto.stringField(env, 11), MiniProto.bytesField(env, 19))
+        val sourceServiceId = source?.rawUuid
         val sourceDevice = MiniProto.varintField(env, 7)?.toInt() ?: 1
         val serverTimestamp = MiniProto.varintField(env, 10) ?: System.currentTimeMillis()
         // Envelope.timestamp (5) is the sender's sent-timestamp — what a retry receipt
         // must name to identify the message the sender should resend.
         val sentTimestamp = MiniProto.varintField(env, 5) ?: serverTimestamp
+        val destination = parseSignalServiceId(MiniProto.stringField(env, 13), MiniProto.bytesField(env, 20))
+        val route = routeEnvelope(destination, source, type, account.aci, account.pni)
+        val activeStore = when (route.identity) {
+            ReceiveIdentity.ACI -> store
+            ReceiveIdentity.PNI -> pniStore ?: run {
+                Log.w(TAG, "envelope skipped: pni-not-ready")
+                return
+            }
+            null -> {
+                Log.i(TAG, "envelope skipped: ${route.reason}")
+                return
+            }
+        }
+        val localUuid = parseSignalServiceId(
+            if (route.identity == ReceiveIdentity.PNI) account.pni else account.aci,
+            null,
+        )?.rawUuid ?: run {
+            Log.w(TAG, "envelope skipped: missing-local-id")
+            return
+        }
+        if (route.identity == ReceiveIdentity.PNI) Log.i(TAG, "decrypt identity=pni type=$type")
 
         var senderE164: String? = null
         var sender: String? = sourceServiceId
         var senderDevice = sourceDevice
 
         val plaintext: ByteArray = try {
-            synchronized(store) { when (type) {
+            synchronized(activeStore) { when (type) {
                 TYPE_DOUBLE_RATCHET -> {
                     val addr = SignalProtocolAddress(sourceServiceId ?: return, sourceDevice)
-                    SessionCipher(store, addr).decrypt(SignalMessage(content))
+                    SessionCipher(activeStore, addr).decrypt(SignalMessage(content))
                 }
                 TYPE_PREKEY -> {
                     val addr = SignalProtocolAddress(sourceServiceId ?: return, sourceDevice)
-                    SessionCipher(store, addr).decrypt(PreKeySignalMessage(content))
+                    SessionCipher(activeStore, addr).decrypt(PreKeySignalMessage(content))
                 }
                 TYPE_UNIDENTIFIED_SENDER -> {
                     val cipher = SealedSessionCipher(
-                        store, UUID.fromString(account.aci), account.number, account.deviceId,
+                        activeStore, UUID.fromString(localUuid), account.number, account.deviceId,
                     )
                     val result = cipher.decrypt(certificateValidator, content, serverTimestamp)
                     sender = result.senderUuid
@@ -341,8 +388,10 @@ class SignalReceiver(
         // field 7); process it so subsequent sender-key group messages decrypt.
         MiniProto.bytesField(contentProto, 7)?.let { skdm ->
             runCatching {
-                synchronized(store) { GroupSessionBuilder(store).process(senderAddress, SenderKeyDistributionMessage(skdm)) }
-            }.onFailure { Log.w(TAG, "SKDM process failed: ${it.message}") }
+                synchronized(activeStore) {
+                    GroupSessionBuilder(activeStore).process(senderAddress, SenderKeyDistributionMessage(skdm))
+                }
+            }.onFailure { Log.w(TAG, "SKDM process failed: ${it.javaClass.simpleName}") }
         }
 
         // Sync from our own other devices.
@@ -817,8 +866,9 @@ class SignalReceiver(
         private const val PREKEY_LOW_THRESHOLD = 20
         private const val TYPE_DOUBLE_RATCHET = 1
         private const val TYPE_PREKEY = 3
-        private const val TYPE_RECEIPT = 5
-        private const val TYPE_UNIDENTIFIED_SENDER = 6
+        private const val TYPE_RECEIPT = ENVELOPE_RECEIPT
+        private const val TYPE_UNIDENTIFIED_SENDER = ENVELOPE_SEALED
+        private const val PNI_REPAIR_UPLOADED = "repair.uploaded"
 
         // Signal production sealed-sender trust roots (from Signal-Android BuildConfig).
         private val TRUST_ROOTS = listOf(
