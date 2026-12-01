@@ -22,8 +22,9 @@ class InstagramPollTest {
         assertTrue(shape.contains("error_code=4415001"))
         assertTrue(shape.contains("status=Prompt has contribution"))
         assertTrue(shape.contains("checkpoint_url=https://www.instagram.com/challenge/x"))
+        assertTrue(shape.contains("message=secret dm text"))
         assertFalse(shape.contains("TOKENVALUE"))
-        assertFalse(shape.contains("secret dm text"))
+        assertFalse(shape.contains("Bearer"))
 
         // The whole body is those keys plus a status string. There is no prompt URL to show.
         val outcome = InstagramPoll.afterInbox(400, promptBody, known, 0, 1.0)

@@ -105,7 +105,7 @@ class InstagramLoginTest {
             InstagramLogin.sessionSurface("app", null, "session-cookie"),
         )
 
-        val web = direct(InstagramLogin.SessionSurface.WEB, browser, app, "Bearer stale")
+        val web = direct(InstagramLogin.SessionSurface.WEB, app, "Bearer stale")
         // direct_v2 is served on i.instagram.com. www.instagram.com/api/v1/direct_v2/ is the HTML 404.
         assertEquals(InstagramLogin.APP_API_BASE, web.base)
         assertEquals(InstagramLogin.APP_ORIGIN, web.origin)
@@ -129,23 +129,29 @@ class InstagramLoginTest {
         assertEquals("https://i.instagram.com/api/v1/direct_v2/threads/broadcast/text/", send)
         assertFalse(inbox.startsWith("https://www.instagram.com/"))
         assertFalse(send.startsWith("https://www.instagram.com/"))
-        assertEquals(browser, web.headers["User-Agent"])
-        assertEquals(InstagramDevice.WEB_APP_ID, web.headers["X-IG-App-ID"])
+        assertEquals(app, web.headers["User-Agent"])
+        assertEquals(InstagramDevice.APP_ID, web.headers["X-IG-App-ID"])
+        assertEquals("567067343352427", web.headers["X-IG-App-ID"])
+        assertEquals("android-deadbeef", web.headers["X-IG-Android-ID"])
+        assertEquals("device-guid", web.headers["X-IG-Device-ID"])
         assertEquals("csrf-cookie", web.headers["X-CSRFToken"])
-        assertEquals(InstagramLogin.WEB_DIRECT_REFERER, web.headers["Referer"])
-        assertEquals("https://www.instagram.com", web.headers["Origin"])
         val cookie = web.headers["Cookie"]!!
         assertTrue(cookie.contains("sessionid=session-cookie"))
         assertTrue(cookie.contains("csrftoken=csrf-cookie"))
         assertTrue(cookie.contains("ds_user_id=42"))
-        assertFalse(web.headers.containsKey("X-IG-Capabilities"))
-        assertFalse(web.headers.containsKey("X-Bloks-Version-Id"))
-        assertFalse(web.headers.containsKey("X-IG-Android-ID"))
-        assertFalse(web.headers["User-Agent"]!!.startsWith("Instagram "))
-        assertFalse(web.headers["User-Agent"]!!.contains(InstagramDevice.APP_VERSION))
-        assertEquals("XMLHttpRequest", web.headers["X-Requested-With"])
-        assertEquals(InstagramLogin.WEB_ASBD_ID, web.headers["X-ASBD-ID"])
-        assertEquals("device-guid", web.headers["X-Web-Device-Id"])
+        assertFalse(web.headers.containsKey("X-ASBD-ID"))
+        assertFalse(web.headers.containsKey("X-Web-Device-Id"))
+        assertFalse(web.headers.containsKey("X-IG-WWW-Claim"))
+        assertFalse(web.headers.containsKey("X-Requested-With"))
+        assertFalse(web.headers.containsKey("Referer"))
+        assertFalse(web.headers.containsKey("Origin"))
+        assertTrue(web.headers["User-Agent"]!!.startsWith("Instagram "))
+        assertTrue(web.headers["User-Agent"]!!.contains(InstagramDevice.APP_VERSION))
+        assertFalse(web.headers["User-Agent"]!!.contains("Chrome/"))
+        assertFalse(web.headers["User-Agent"]!!.contains("Mozilla"))
+        val login = InstagramLogin.webLoginHeaders(browser, "csrf-cookie", "0", null)
+        assertEquals(browser, login["User-Agent"])
+        assertFalse(login.containsKey("Authorization"))
         val bearer = web.headers["Authorization"]!!
         assertTrue(bearer.startsWith("Bearer IGT:2:"))
         assertFalse(bearer.contains("stale"))
@@ -177,7 +183,7 @@ class InstagramLoginTest {
         assertTrue(missing.contains("ds_user_id=false"))
         assertFalse(missing.contains("only"))
 
-        val mobile = direct(InstagramLogin.SessionSurface.APP, browser, app, "Bearer IGT:2:abc")
+        val mobile = direct(InstagramLogin.SessionSurface.APP, app, "Bearer IGT:2:abc")
         assertEquals(InstagramLogin.APP_API_BASE, mobile.base)
         assertEquals(InstagramLogin.APP_ORIGIN, mobile.origin)
         assertEquals(
@@ -224,12 +230,10 @@ class InstagramLoginTest {
 
     private fun direct(
         surface: InstagramLogin.SessionSurface,
-        browser: String,
         app: String,
         authorization: String,
     ) = InstagramLogin.directTransport(
         surface = surface,
-        browserUserAgent = browser,
         appUserAgent = app,
         csrf = "csrf-cookie",
         sessionId = "session-cookie",

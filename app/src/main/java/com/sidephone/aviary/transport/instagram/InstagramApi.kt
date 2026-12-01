@@ -73,7 +73,6 @@ class InstagramApi(
     private fun transport(surface: InstagramLogin.SessionSurface): InstagramLogin.DirectTransport =
         InstagramLogin.directTransport(
             surface = surface,
-            browserUserAgent = if (surface == InstagramLogin.SessionSurface.WEB) device.browserUserAgent() else device.userAgent,
             appUserAgent = device.userAgent,
             csrf = account.csrfToken,
             sessionId = account.sessionId,
@@ -88,7 +87,10 @@ class InstagramApi(
         )
 
     private fun FormBody.Builder.deviceIfApp(surface: InstagramLogin.SessionSurface): FormBody.Builder = apply {
-        if (surface == InstagramLogin.SessionSurface.APP) add("device_id", device.androidId)
+        // Both a private-API login and a website session's IGT bearer present the Android device id.
+        if (surface == InstagramLogin.SessionSurface.APP || surface == InstagramLogin.SessionSurface.WEB) {
+            add("device_id", device.androidId)
+        }
     }
 
     /** Pull the rotating auth headers/cookies Instagram sets on a response into the account. */

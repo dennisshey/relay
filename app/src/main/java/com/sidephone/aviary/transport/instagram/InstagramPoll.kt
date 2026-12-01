@@ -50,13 +50,15 @@ object InstagramPoll {
             val value = raw?.toString() ?: return
             if (value.isBlank() || value == "null") return
             val interesting = key.equals("status", true) ||
+                key.equals("message", true) ||
                 key.contains("prompt", true) ||
                 key.contains("url", true) ||
                 key.equals("error_code", true)
             if (!interesting) return
-            if (value.length > 180) return
             if (value.contains("sessionid", true) || value.contains("Bearer", true)) return
-            notes += "$key=$value"
+            val shown = if (key.equals("message", true)) value.take(120) else value.take(180)
+            if (shown.isEmpty()) return
+            notes += "$key=$shown"
         }
         for (key in keys) {
             if (json.optJSONObject(key) == null && json.optJSONArray(key) == null) consider(key, json.opt(key))
