@@ -74,6 +74,14 @@ jobs:
       - name: Save arm64 release APK
         run: cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/relay-release.apk"
 
+      # /dev/kvm is often root-only until udev runs. The emulator then dies mid-boot.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
       # This emulator is x86_64. The sideload APK is arm64-only, so the launch check rebuilds
       # the same release variant with x86_64 JNI. R8 output is the same; only the native libs differ.
       - name: Launch release APK
@@ -81,10 +89,10 @@ jobs:
         with:
           api-level: 34
           arch: x86_64
-          target: google_apis
+          target: default
           disable-animations: true
-          emulator-boot-timeout: 600
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          emulator-boot-timeout: 1200
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect
           script: |
             set -euo pipefail
             chmod +x gradlew
