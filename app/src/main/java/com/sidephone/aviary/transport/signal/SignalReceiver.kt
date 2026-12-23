@@ -8,6 +8,7 @@ import com.sidephone.aviary.data.InboxCategory
 import com.sidephone.aviary.data.MessageEntity
 import com.sidephone.aviary.data.MessageStatus
 import com.sidephone.aviary.data.UnifiedRepository
+import com.sidephone.aviary.data.shouldSilenceNotification
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -799,8 +800,7 @@ class SignalReceiver(
             // muting a busy group rather than leaving it: you still want the parts meant for
             // you. Everything else follows the usual rules — secondary groups stay quiet,
             // secondary 1:1 threads still notify, primary always notifies.
-            val muted = if (isGroup && aimedAtMe) false
-            else convo.muted || (convo.category == InboxCategory.SECONDARY && isGroup)
+            val muted = convo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = aimedAtMe)
             com.sidephone.aviary.data.Notifier.post(
                 context, convo.id,
                 sender = senderName,
@@ -838,7 +838,7 @@ class SignalReceiver(
             timestamp = if (ts > 0) ts else System.currentTimeMillis(),
             isGroup = isGroup,
             groupTitle = convo.title,
-            muted = convo.muted || convo.category == InboxCategory.SECONDARY,
+            muted = convo.shouldSilenceNotification(isGroup = isGroup, silenceSecondaryDirect = true),
         )
     }
 

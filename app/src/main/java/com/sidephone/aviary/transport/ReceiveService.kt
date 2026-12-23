@@ -25,7 +25,7 @@ class ReceiveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = NotificationCompat.Builder(this, RelayApp.CHANNEL_BACKGROUND)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Messenger")
+            .setContentTitle("Relay")
             .setContentText("Receiving messages")
             .setOngoing(true)
             .setShowWhen(false)

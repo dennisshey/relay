@@ -772,7 +772,7 @@ class SmsTransport(
             avatarPath = avatarStore.path(convo.externalId),
             isGroup = isGroup,
             groupTitle = if (isGroup) convo.title else null,
-            muted = convo.muted,
+            muted = convo.blocked || convo.muted,
         )
     }
 

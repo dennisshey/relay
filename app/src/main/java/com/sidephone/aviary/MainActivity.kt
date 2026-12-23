@@ -20,11 +20,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.sidephone.aviary.ui.AccountsScreen
+import com.sidephone.aviary.ui.ArchivedScreen
 import com.sidephone.aviary.ui.AviaryTheme
 import com.sidephone.aviary.ui.InboxScreen
 import com.sidephone.aviary.ui.NewMessageScreen
 import com.sidephone.aviary.ui.IMessageSetupScreen
 import com.sidephone.aviary.ui.SignalLinkScreen
+import com.sidephone.aviary.ui.ThreadMediaScreen
 import com.sidephone.aviary.ui.ThreadScreen
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -148,7 +150,7 @@ private fun AviaryNav(
             is LaunchDestination.SendTo -> app.smsTransport.startConversation(target.address).getOrNull()
         } ?: return@LaunchedEffect
         val currentId = nav.currentBackStackEntry
-            ?.takeIf { it.destination.route == "thread/{id}" }
+            ?.takeIf { it.destination.route?.startsWith("thread/{id}") == true }
             ?.arguments?.getLong("id")
         if (currentId != convoId) {
             nav.navigate("thread/$convoId") {
@@ -162,9 +164,13 @@ private fun AviaryNav(
         composable("inbox") {
             InboxScreen(
                 app = app,
-                onOpenThread = { nav.navigate("thread/$it") },
+                onOpenThread = { id, focusId ->
+                    val route = if (focusId > 0L) "thread/$id?focusMessageId=$focusId" else "thread/$id"
+                    nav.navigate(route)
+                },
                 onNewMessage = { nav.navigate("new") },
                 onOpenAccounts = { nav.navigate("accounts") },
+                onOpenArchived = { nav.navigate("archived") },
                 onRequestDefaultSms = {
                     val rm = app.getSystemService(RoleManager::class.java)
                     if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
@@ -173,15 +179,41 @@ private fun AviaryNav(
                 },
             )
         }
+        composable("archived") {
+            ArchivedScreen(
+                app = app,
+                onOpenThread = { nav.navigate("thread/$it") },
+                onBack = { nav.popBackStack() },
+            )
+        }
         composable(
-            "thread/{id}",
+            "thread/{id}?focusMessageId={focusMessageId}",
+            arguments = listOf(
+                navArgument("id") { type = NavType.LongType },
+                navArgument("focusMessageId") {
+                    type = NavType.LongType
+                    defaultValue = -1L
+                },
+            )
+        ) { entry ->
+            val convoId = entry.arguments!!.getLong("id")
+            ThreadScreen(
+                app = app,
+                conversationId = convoId,
+                focusMessageId = entry.arguments!!.getLong("focusMessageId"),
+                onBack = { nav.popBackStack() },
+                onOpenThread = { nav.navigate("thread/$it") },
+                onOpenMedia = { nav.navigate("media/$convoId") },
+            )
+        }
+        composable(
+            "media/{id}",
             arguments = listOf(navArgument("id") { type = NavType.LongType })
         ) { entry ->
-            ThreadScreen(
+            ThreadMediaScreen(
                 app = app,
                 conversationId = entry.arguments!!.getLong("id"),
                 onBack = { nav.popBackStack() },
-                onOpenThread = { nav.navigate("thread/$it") },
             )
         }
         composable("new") {
@@ -199,6 +231,7 @@ private fun AviaryNav(
                 onLinkSignal = { nav.navigate("signal-link") },
                 onSetupImessage = { nav.navigate("imessage-setup") },
                 onLoginInstagram = { nav.navigate("instagram-login") },
+                onOpenArchived = { nav.navigate("archived") },
                 onBack = { nav.popBackStack() },
             )
         }

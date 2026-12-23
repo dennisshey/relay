@@ -9,6 +9,7 @@ import com.sidephone.aviary.data.MessageEntity
 import com.sidephone.aviary.data.MessageStatus
 import com.sidephone.aviary.data.Protocol
 import com.sidephone.aviary.data.UnifiedRepository
+import com.sidephone.aviary.data.shouldSilenceNotification
 import com.sidephone.aviary.imessage.ImessageNative
 import com.sidephone.aviary.transport.MessageTransport
 import com.sidephone.aviary.transport.ReachabilityAware
@@ -983,8 +984,7 @@ class IMessageTransport(
             val mentioned = msg.optBoolean("mentioned", false)
             // Secondary groups notify only when you're @mentioned; secondary 1:1 threads still
             // notify for every message; primary always notifies.
-            val muted = convo.muted ||
-                (convo.category == InboxCategory.SECONDARY && isGroup && !mentioned)
+            val muted = convo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = mentioned)
             val senderName = if (isGroup) (resolveContact(sender).first ?: cleanHandle(sender)) else desiredTitle
             // Cache the member's name so the group bubble labels them by name, not a raw handle.
             if (isGroup) resolveContact(sender).first?.let {
@@ -1022,7 +1022,7 @@ class IMessageTransport(
             timestamp = if (timestamp > 0) timestamp else System.currentTimeMillis(),
             isGroup = isGroup,
             groupTitle = convo.groupName?.takeIf { it.isNotBlank() } ?: convo.title,
-            muted = convo.muted || convo.category == InboxCategory.SECONDARY,
+            muted = convo.shouldSilenceNotification(isGroup = isGroup, silenceSecondaryDirect = true),
         )
     }
 

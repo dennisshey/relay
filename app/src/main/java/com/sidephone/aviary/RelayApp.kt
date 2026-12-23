@@ -44,6 +44,7 @@ class RelayApp : Application(), coil.ImageLoaderFactory {
                 com.sidephone.aviary.data.MIGRATION_9_10,
                 com.sidephone.aviary.data.MIGRATION_10_11,
                 com.sidephone.aviary.data.MIGRATION_11_12,
+                com.sidephone.aviary.data.MIGRATION_12_13,
             )
             .build()
     }
@@ -137,7 +138,7 @@ class RelayApp : Application(), coil.ImageLoaderFactory {
                 CHANNEL_BACKGROUND,
                 "Background activity",
                 NotificationManager.IMPORTANCE_MIN
-            ).apply { description = "Keeps Messenger receiving in the background" }
+            ).apply { description = "Keeps Relay receiving in the background" }
         )
     }
 

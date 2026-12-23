@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.Flow
 class UnifiedRepository(private val db: AviaryDatabase) {
 
     fun conversations(): Flow<List<ConversationEntity>> = db.conversations().all()
+    fun archivedConversations(): Flow<List<ConversationEntity>> = db.conversations().archived()
+    fun allNonHiddenConversations(): Flow<List<ConversationEntity>> = db.conversations().allNonHidden()
     fun conversation(id: Long): Flow<ConversationEntity?> = db.conversations().byId(id)
     fun messages(conversationId: Long): Flow<List<MessageEntity>> =
         db.messages().forConversation(conversationId)
@@ -16,6 +18,9 @@ class UnifiedRepository(private val db: AviaryDatabase) {
     /** The latest [limit] messages (oldest-first) — a growing window for thread pagination. */
     fun messagesPaged(conversationId: Long, limit: Int): Flow<List<MessageEntity>> =
         db.messages().forConversationPaged(conversationId, limit)
+
+    fun mediaForConversation(conversationId: Long): Flow<List<MessageEntity>> =
+        db.messages().mediaForConversation(conversationId)
 
     suspend fun getConversation(id: Long): ConversationEntity? = db.conversations().get(id)
 
@@ -270,12 +275,52 @@ class UnifiedRepository(private val db: AviaryDatabase) {
     suspend fun setMuted(conversationId: Long, muted: Boolean) =
         db.conversations().setMuted(conversationId, muted)
 
+    suspend fun setArchived(conversationId: Long, archived: Boolean) =
+        db.conversations().setArchived(conversationId, archived)
+
+    suspend fun setPinned(conversationId: Long, pinned: Boolean) =
+        db.conversations().setPinned(conversationId, pinned)
+
+    suspend fun setBlocked(conversationId: Long, blocked: Boolean) =
+        db.conversations().setBlocked(conversationId, blocked)
+
     suspend fun setDraft(conversationId: Long, draft: String) =
         db.conversations().setDraft(conversationId, draft)
 
     /** Conversation ids whose messages contain [query] — content search for the inbox. */
     suspend fun searchMessageConversations(query: String): List<Long> =
         db.messages().conversationIdsMatching(escapeLikeQuery(query))
+
+    /** Matching messages across all conversations, newest first. */
+    suspend fun searchMessageHits(query: String): List<MessageSearchHit> =
+        db.messages().searchHits(escapeLikeQuery(query))
+
+    /** Matching message ids in a single conversation, oldest first. */
+    suspend fun searchMessageIdsInConversation(conversationId: Long, query: String): List<Long> =
+        db.messages().searchIdsInConversation(conversationId, escapeLikeQuery(query))
+
+    /** Number of messages at or after [message] in its conversation, for loading enough pages. */
+    suspend fun countMessagesFrom(conversationId: Long, message: MessageEntity): Int =
+        db.messages().countFromMessage(conversationId, message.timestamp, message.id)
+
+    /** Snapshot the entire local database in one read transaction for encrypted backup. */
+    suspend fun exportBackupSnapshot(): BackupSnapshot = db.withTransaction {
+        BackupSnapshot(
+            conversations = db.conversations().allSnapshot(),
+            messages = db.messages().allSnapshot(),
+            linkPreviews = db.linkPreviews().allSnapshot(),
+        )
+    }
+
+    /** Replace the local database atomically with a decrypted backup snapshot. */
+    suspend fun restoreBackupSnapshot(snapshot: BackupSnapshot) = db.withTransaction {
+        db.messages().deleteAll()
+        db.conversations().deleteAll()
+        db.linkPreviews().deleteAll()
+        if (snapshot.conversations.isNotEmpty()) db.conversations().insertAll(snapshot.conversations)
+        if (snapshot.messages.isNotEmpty()) db.messages().insertAll(snapshot.messages)
+        if (snapshot.linkPreviews.isNotEmpty()) db.linkPreviews().insertAll(snapshot.linkPreviews)
+    }
 
     /** Body of a message identified by its transport-local id, for reply previews. */
     suspend fun bodyForExternal(transportId: String, externalId: String): String? =

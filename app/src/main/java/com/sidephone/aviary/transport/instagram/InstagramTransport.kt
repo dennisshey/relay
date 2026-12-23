@@ -10,6 +10,7 @@ import com.sidephone.aviary.data.MessageStatus
 import com.sidephone.aviary.data.Protocol
 import com.sidephone.aviary.data.UnifiedRepository
 import com.sidephone.aviary.data.isGroup
+import com.sidephone.aviary.data.shouldSilenceNotification
 import com.sidephone.aviary.transport.MessageTransport
 import com.sidephone.aviary.transport.TransportStatus
 import kotlinx.coroutines.CoroutineScope
@@ -410,7 +411,7 @@ class InstagramTransport(
                 avatarPath = if (isGroup) avatarStore.path(sender) ?: avatarStore.path(convo.externalId)
                     else avatarStore.path(convo.externalId),
                 timestamp = timestamp,
-                muted = convo.muted || convo.category == InboxCategory.SECONDARY,
+                muted = convo.shouldSilenceNotification(isGroup = isGroup, silenceSecondaryDirect = true),
                 isGroup = isGroup,
                 groupTitle = if (isGroup) convo.title else null,
             )
@@ -487,7 +488,7 @@ class InstagramTransport(
                     },
                     avatarPath = if (group) avatarStore.path(added) ?: avatarStore.path(convo.externalId)
                         else avatarStore.path(convo.externalId),
-                    muted = convo.muted || convo.category == InboxCategory.SECONDARY,
+                    muted = convo.shouldSilenceNotification(isGroup = group, silenceSecondaryDirect = true),
                     isGroup = group,
                     groupTitle = if (group) convo.title else null,
                 )

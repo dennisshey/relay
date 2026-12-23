@@ -58,7 +58,7 @@ fun ConversationAvatar(convo: ConversationEntity, size: Dp, avatarPath: String? 
                 Icon(Icons.Filled.Groups, null, tint = Color.White, modifier = Modifier.size(size * 0.58f))
             else -> Text(
                 convo.displayTitle.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?",
-                color = Color.White, fontWeight = FontWeight.Bold,
+                color = Color.White, fontWeight = FontWeight.Medium,
                 style = MaterialTheme.typography.titleMedium,
             )
         }
