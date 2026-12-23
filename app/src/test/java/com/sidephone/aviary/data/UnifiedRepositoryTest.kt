@@ -2,9 +2,11 @@ package com.sidephone.aviary.data
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -12,6 +14,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class UnifiedRepositoryTest {
 
@@ -228,10 +234,209 @@ class UnifiedRepositoryTest {
     }
 
     @Test
-    fun mergeConversationsPreservesBlockedArchivedAndPinnedFromEitherSide() = runBlocking {
+    fun concurrentRestoreWithMediaStorePreservesInboundMessageDuringAttachmentWrite() = runBlocking {
+        val destDir = Files.createTempDirectory("relay-r2-1-media").toFile()
+        try {
+            val destMedia = MediaStore(destDir)
+            val store = InMemoryStore()
+            val repo = store.repository()
+
+            val aliceBefore = repo.upsertConversation(
+                transportId = "signal",
+                externalId = "aci-alice",
+                address = "+13145550101",
+                title = "Alice",
+                category = InboxCategory.PRIMARY,
+            )
+            assertEquals(1L, aliceBefore.id)
+
+            val photoBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 7, 8, 9)
+            val oldPhotoPath = "/old/device/photo.jpg"
+            val backup = BackupSnapshot(
+                conversations = listOf(
+                    ConversationEntity(
+                        id = 1L,
+                        transportId = "sms",
+                        externalId = "thread-bob",
+                        address = "+13145550102",
+                        title = "Bob",
+                        lastMessageAt = 100L,
+                        lastPreview = "Bob SMS",
+                    ),
+                    ConversationEntity(
+                        id = 5L,
+                        transportId = "signal",
+                        externalId = "aci-alice",
+                        address = "+13145550101",
+                        title = "Alice",
+                        lastMessageAt = 200L,
+                        lastPreview = "Old photo",
+                    ),
+                ),
+                messages = listOf(
+                    MessageEntity(
+                        id = 10L,
+                        conversationId = 5L,
+                        transportId = "signal",
+                        externalId = "aci-alice:200",
+                        sender = "aci-alice",
+                        body = "Old photo",
+                        timestamp = 200L,
+                        outgoing = false,
+                        status = MessageStatus.RECEIVED,
+                        mediaPath = oldPhotoPath,
+                        mediaType = "image/jpeg",
+                    ),
+                ),
+                linkPreviews = emptyList(),
+                attachments = listOf(BackupAttachment(path = oldPhotoPath, bytes = photoBytes)),
+            )
+
+            val attachmentWriteStarted = CompletableDeferred<Unit>()
+            val allowAttachmentWriteFinish = CountDownLatch(1)
+
+            val restoreJob = launch(Dispatchers.IO) {
+                repo.restoreBackupSnapshot(backup, destMedia) {
+                    attachmentWriteStarted.complete(Unit)
+                    allowAttachmentWriteFinish.await(5, TimeUnit.SECONDS)
+                }
+            }
+
+            attachmentWriteStarted.await()
+
+            var recordOutcome: RecordMessageOutcome? = null
+            val recordJob = launch(Dispatchers.Default) {
+                recordOutcome = repo.recordMessageWithConversation(
+                    MessageEntity(
+                        conversationId = aliceBefore.id,
+                        transportId = "signal",
+                        externalId = "aci-alice:900",
+                        sender = "aci-alice",
+                        body = "Arrived during attachment write",
+                        timestamp = 900L,
+                        outgoing = false,
+                        status = MessageStatus.RECEIVED,
+                    ),
+                    expectedConversation = aliceBefore,
+                )
+            }
+
+            // Give recordJob a chance to contend on restoreLock; it must wait until restore finishes.
+            delay(50)
+            assertTrue(recordJob.isActive)
+
+            allowAttachmentWriteFinish.countDown()
+            restoreJob.join()
+            recordJob.join()
+
+            // Inbound message survived and was returned with Alice's post-restore conversation id (5).
+            val inserted = recordOutcome as? RecordMessageOutcome.Inserted
+            assertNotNull(inserted)
+            assertEquals(5L, inserted!!.conversation.id)
+            assertEquals("aci-alice", inserted.conversation.externalId)
+
+            assertTrue(repo.messages(1L).first().isEmpty())
+            val aliceMsgs = repo.messages(5L).first()
+            assertEquals(2, aliceMsgs.size)
+            assertEquals("Old photo", aliceMsgs[0].body)
+            assertArrayEquals(photoBytes, File(aliceMsgs[0].mediaPath!!).readBytes())
+            assertEquals("Arrived during attachment write", aliceMsgs[1].body)
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recordMessageWithConversationReturnsPostRestoreConversationIdForNotification() = runBlocking {
+        val repo = InMemoryStore().repository()
+        val aliceBefore = repo.upsertConversation(
+            transportId = "sms",
+            externalId = "thread-alice",
+            address = "+13145550101",
+            title = "Alice",
+            category = InboxCategory.PRIMARY,
+        )
+        assertEquals(1L, aliceBefore.id)
+
+        // Case 1: Restore moves Alice to id=9 and puts Bob at id=1.
+        repo.restoreBackupSnapshot(
+            BackupSnapshot(
+                conversations = listOf(
+                    ConversationEntity(
+                        id = 1L,
+                        transportId = "sms",
+                        externalId = "thread-bob",
+                        address = "+13145550102",
+                        title = "Bob",
+                        lastMessageAt = 100L,
+                        lastPreview = "Bob",
+                    ),
+                    ConversationEntity(
+                        id = 9L,
+                        transportId = "sms",
+                        externalId = "thread-alice",
+                        address = "+13145550101",
+                        title = "Alice",
+                        lastMessageAt = 50L,
+                        lastPreview = "Old",
+                    ),
+                ),
+                messages = emptyList(),
+                linkPreviews = emptyList(),
+            )
+        )
+
+        val outcome = repo.recordMessageWithConversation(
+            MessageEntity(
+                conversationId = aliceBefore.id,
+                transportId = "sms",
+                externalId = "sms-501",
+                sender = "+13145550101",
+                body = "Notify Alice not Bob",
+                timestamp = 501L,
+                outgoing = false,
+                status = MessageStatus.RECEIVED,
+            ),
+            expectedConversation = aliceBefore,
+        )
+        val inserted = outcome as RecordMessageOutcome.Inserted
+        assertEquals(9L, inserted.conversation.id)
+        assertEquals("thread-alice", inserted.conversation.externalId)
+        assertEquals("Alice", repo.getConversation(inserted.conversation.id)?.title)
+
+        // Case 2: Restore omits Alice completely while Bob owns id=1.
+        val carolBefore = ConversationEntity(
+            id = 1L,
+            transportId = "instagram",
+            externalId = "ig-carol",
+            address = "carol",
+            title = "Carol",
+            category = InboxCategory.PRIMARY,
+        )
+        val outcome2 = repo.recordMessageWithConversation(
+            MessageEntity(
+                conversationId = carolBefore.id,
+                transportId = "instagram",
+                externalId = "ig-item-1",
+                sender = "carol",
+                body = "Hello from Carol",
+                timestamp = 600L,
+                outgoing = false,
+                status = MessageStatus.RECEIVED,
+            ),
+            expectedConversation = carolBefore,
+        )
+        val inserted2 = outcome2 as RecordMessageOutcome.Inserted
+        assertNotEquals(1L, inserted2.conversation.id)
+        assertEquals("ig-carol", inserted2.conversation.externalId)
+        assertEquals("Carol", repo.getConversation(inserted2.conversation.id)?.title)
+    }
+
+    @Test
+    fun mergeConversationsPreservesBlockedAndPinnedWithoutArchivingLiveTarget() = runBlocking {
         val repo = InMemoryStore().repository()
 
-        // Case 1: flags set on source, unset on target -> carried onto kept target.
+        // Case 1: flags set on source, unset on live target -> blocked & pinned carry, archived does NOT.
         val target = repo.upsertConversation("sms", "t-1", "+13145550101", "Maya", InboxCategory.PRIMARY)
         val source = repo.upsertConversation("imessage", "tel:+13145550101", "+13145550101", "Maya", InboxCategory.PRIMARY)
         repo.setBlocked(source.id, true)
@@ -256,11 +461,11 @@ class UnifiedRepositoryTest {
         assertNull(repo.getConversation(source.id))
         val kept = repo.getConversation(target.id)!!
         assertTrue(kept.blocked)
-        assertTrue(kept.archived)
+        assertFalse(kept.archived)
         assertTrue(kept.pinned)
         assertEquals(1, repo.messages(target.id).first().size)
 
-        // Case 2: flags set on target, unset on source -> target keeps its flags.
+        // Case 2: flags set on target, unset on source -> target keeps its flags (including archived).
         val target2 = repo.upsertConversation("sms", "t-2", "+13145550102", "Sam", InboxCategory.PRIMARY)
         val source2 = repo.upsertConversation("imessage", "tel:+13145550102", "+13145550102", "Sam", InboxCategory.PRIMARY)
         repo.setBlocked(target2.id, true)
@@ -286,7 +491,7 @@ class UnifiedRepositoryTest {
     }
 
     @Test
-    fun mergePhoneDuplicatesCarriesFlagsOntoSurvivingSmsThread() = runBlocking {
+    fun mergePhoneDuplicatesKeepsLiveSmsThreadInInboxWhenImessageDuplicateWasArchived() = runBlocking {
         val repo = InMemoryStore().repository()
         val sms = repo.upsertConversation("sms", "t-10", "+13145550199", "Taylor", InboxCategory.PRIMARY)
         val im = repo.upsertConversation("imessage", "tel:+13145550199", "314-555-0199", "Taylor", InboxCategory.PRIMARY)
@@ -299,7 +504,9 @@ class UnifiedRepositoryTest {
         assertNull(repo.getConversation(im.id))
         val kept = repo.getConversation(sms.id)!!
         assertTrue(kept.blocked)
-        assertTrue(kept.archived)
+        assertFalse(kept.archived)
         assertTrue(kept.pinned)
+        assertTrue(repo.conversations().first().any { it.id == sms.id })
+        assertTrue(repo.archivedConversations().first().none { it.id == sms.id })
     }
 }

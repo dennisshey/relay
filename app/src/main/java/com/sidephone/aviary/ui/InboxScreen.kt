@@ -296,7 +296,7 @@ fun InboxScreen(
                             onRequestDelete = { pendingDelete = convo },
                             compact = compact,
                         )
-                        HairlineDivider(Modifier.padding(start = if (compact) 55.dp else 73.dp))
+                        HairlineDivider(Modifier.padding(start = if (compact) 49.dp else 65.dp))
                     }
                 }
                 if (!searching && archivedConversations.isNotEmpty()) {
@@ -526,7 +526,7 @@ private fun ConversationRow(
                 .fillMaxWidth()
                 .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
                 .padding(
-                    start = if (compact) 3.dp else 4.dp,
+                    start = if (compact) 10.dp else 14.dp,
                     end = if (compact) 9.dp else 12.dp,
                     top = if (compact) 4.5.dp else 7.dp,
                     bottom = if (compact) 4.5.dp else 7.dp,
@@ -534,14 +534,6 @@ private fun ConversationRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val badgeText = formatUnreadBadge(convo.unreadCount)
-            Box(Modifier.width(if (compact) 13.dp else 18.dp), contentAlignment = Alignment.Center) {
-                if (convo.unreadCount == 1) {
-                    Box(
-                        Modifier.size(if (compact) 6.dp else 8.dp)
-                            .background(MaterialTheme.colorScheme.primary, CircleShape)
-                    )
-                }
-            }
             ConversationAvatar(convo, if (compact) 32.dp else 42.dp, avatarPath)
             Spacer(Modifier.width(if (compact) 7.dp else 9.dp))
             Column(Modifier.weight(1f)) {
@@ -701,9 +693,9 @@ private fun ConversationRow(
     }
 }
 
-/** Unread badge text for an inbox row: null for 0 or 1 (dot handles 1), "2".."99", or "99+". */
+/** Unread badge text for an inbox row: null for 0, "1".."99", or "99+". */
 internal fun formatUnreadBadge(count: Int): String? = when {
-    count <= 1 -> null
+    count <= 0 -> null
     count > 99 -> "99+"
     else -> count.toString()
 }

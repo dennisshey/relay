@@ -116,7 +116,11 @@ object LocalBackup {
 
     /** Write backup attachment bytes into [mediaStore] and rewrite message mediaPath references
      *  to the newly written files. */
-    fun restoreAttachments(snapshot: BackupSnapshot, mediaStore: MediaStore): BackupSnapshot {
+    fun restoreAttachments(
+        snapshot: BackupSnapshot,
+        mediaStore: MediaStore,
+        onAttachmentSaved: ((String) -> Unit)? = null,
+    ): BackupSnapshot {
         val byPath = snapshot.attachments.associateBy { it.path }
         val restoredPaths = HashMap<Pair<String, String?>, String>()
         val rewritten = snapshot.messages.map { m ->
@@ -124,7 +128,9 @@ object LocalBackup {
             val att = byPath[oldPath]
             if (att != null) {
                 val newPath = restoredPaths.getOrPut(oldPath to m.mediaType) {
-                    mediaStore.save(att.bytes, m.mediaType)
+                    mediaStore.save(att.bytes, m.mediaType).also { saved ->
+                        onAttachmentSaved?.invoke(saved)
+                    }
                 }
                 m.copy(mediaPath = newPath)
             } else if (File(oldPath).isFile) {

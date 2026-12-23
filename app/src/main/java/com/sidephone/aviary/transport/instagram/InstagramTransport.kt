@@ -401,7 +401,7 @@ class InstagramTransport(
             mediaType = "image/jpeg"
         }
 
-        val rowId = repo.recordMessage(
+        val stored = repo.recordMessageWithConversation(
             MessageEntity(
                 conversationId = convo.id, transportId = ID, externalId = itemId,
                 sender = sender,
@@ -412,17 +412,18 @@ class InstagramTransport(
             ),
             expectedConversation = convo,
         )
-        if (rowId > 0 && !fromMe) {
-            val senderName = if (isGroup) contactNames.get(sender) ?: sender else convo.title
+        if (stored is com.sidephone.aviary.data.RecordMessageOutcome.Inserted && !fromMe) {
+            val targetConvo = stored.conversation
+            val senderName = if (isGroup) contactNames.get(sender) ?: sender else targetConvo.title
             com.sidephone.aviary.data.Notifier.post(
-                context, convo.id, sender = senderName,
+                context, targetConvo.id, sender = senderName,
                 body = body.ifBlank { com.sidephone.aviary.data.mediaLabel(mediaType).ifBlank { "New message" } },
-                avatarPath = if (isGroup) avatarStore.path(sender) ?: avatarStore.path(convo.externalId)
-                    else avatarStore.path(convo.externalId),
+                avatarPath = if (isGroup) avatarStore.path(sender) ?: avatarStore.path(targetConvo.externalId)
+                    else avatarStore.path(targetConvo.externalId),
                 timestamp = timestamp,
-                muted = convo.shouldSilenceNotification(isGroup = isGroup, silenceSecondaryDirect = true),
+                muted = targetConvo.shouldSilenceNotification(isGroup = isGroup, silenceSecondaryDirect = true),
                 isGroup = isGroup,
-                groupTitle = if (isGroup) convo.title else null,
+                groupTitle = if (isGroup) targetConvo.title else null,
             )
         }
     }

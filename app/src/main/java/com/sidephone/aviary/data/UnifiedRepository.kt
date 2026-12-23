@@ -6,6 +6,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
+ * Result of recording a message, including the authoritative [ConversationEntity] the row was
+ * stored under (which may have a different id than the caller's pre-restore snapshot).
+ */
+sealed interface RecordMessageOutcome {
+    data class Inserted(val rowId: Long, val conversation: ConversationEntity) : RecordMessageOutcome
+    data class Skipped(val conversation: ConversationEntity?) : RecordMessageOutcome
+}
+
+/**
  * The single store behind the unified inbox. Transports feed it; the UI reads it.
  */
 class UnifiedRepository internal constructor(
@@ -153,9 +162,8 @@ class UnifiedRepository internal constructor(
 
     /**
      * Fold [sourceId] into [targetId]: move its messages over, carry across the later
-     * activity/preview/unread and any blocked/archived/pinned flags, and delete the source row.
-     * Used to collapse duplicate threads that resolve to the same contact (e.g. a person reached
-     * by both email and phone).
+     * activity/preview/unread and any blocked/pinned flags, and delete the source row.
+     * A live target thread is never archived just because a duplicate source was archived.
      */
     suspend fun mergeConversations(targetId: Long, sourceId: Long) {
         if (targetId == sourceId) return
@@ -169,7 +177,6 @@ class UnifiedRepository internal constructor(
                 conversationsDao.touch(targetId, target.lastMessageAt, target.lastPreview, source.unreadCount)
             }
             if (source.blocked && !target.blocked) conversationsDao.setBlocked(targetId, true)
-            if (source.archived && !target.archived) conversationsDao.setArchived(targetId, true)
             if (source.pinned && !target.pinned) conversationsDao.setPinned(targetId, true)
             conversationsDao.deleteById(sourceId)
         }
@@ -239,14 +246,28 @@ class UnifiedRepository internal constructor(
         m: MessageEntity,
         countUnread: Boolean = !m.outgoing,
         expectedConversation: ConversationEntity? = null,
-    ): Long = restoreLock.withLock {
+    ): Long = when (val outcome = recordMessageWithConversation(m, countUnread, expectedConversation)) {
+        is RecordMessageOutcome.Inserted -> outcome.rowId
+        is RecordMessageOutcome.Skipped -> -1L
+    }
+
+    /**
+     * Record a message and return the authoritative [ConversationEntity] it was stored under.
+     * Callers that post notifications must use the returned conversation rather than a snapshot
+     * loaded before a concurrent backup restore reassigned conversation ids.
+     */
+    suspend fun recordMessageWithConversation(
+        m: MessageEntity,
+        countUnread: Boolean = !m.outgoing,
+        expectedConversation: ConversationEntity? = null,
+    ): RecordMessageOutcome = restoreLock.withLock {
         inTransaction {
             val convo = resolveConversationForMessage(m.conversationId, expectedConversation)
-                ?: return@inTransaction -1L
+                ?: return@inTransaction RecordMessageOutcome.Skipped(null)
             val target = if (m.conversationId == convo.id) m else m.copy(conversationId = convo.id)
             val stored = withFirstAttemptAt(target)
             val rowId = messagesDao.insert(stored)
-            if (rowId <= 0) return@inTransaction rowId // duplicate from a re-sync
+            if (rowId <= 0) return@inTransaction RecordMessageOutcome.Skipped(convo)
             // A deleted (hidden) thread stays hidden for old re-deliveries, but a genuinely new
             // message (after the deletion) brings it back.
             if (convo.hidden && stored.timestamp > convo.hiddenAt) conversationsDao.unhide(convo.id)
@@ -266,7 +287,8 @@ class UnifiedRepository internal constructor(
             } else if (countUnread) {
                 conversationsDao.touch(convo.id, convo.lastMessageAt, convo.lastPreview, 1)
             }
-            rowId
+            val updated = conversationsDao.get(convo.id) ?: convo
+            RecordMessageOutcome.Inserted(rowId, updated)
         }
     }
 
@@ -381,17 +403,20 @@ class UnifiedRepository internal constructor(
     }
 
     /** Replace the local database atomically with a decrypted backup snapshot, restoring any
-     *  bundled attachment files into [mediaStore] when provided. */
+     *  bundled attachment files into [mediaStore] when provided. Holds [restoreLock] across
+     *  attachment extraction as well as the DB transaction so an inbound message cannot land
+     *  while attachments are being written and then be wiped by `deleteAll()`. */
     suspend fun restoreBackupSnapshot(
         snapshot: BackupSnapshot,
         mediaStore: MediaStore? = null,
+        onAttachmentSaved: ((String) -> Unit)? = null,
     ) {
-        val prepared = if (mediaStore != null) {
-            LocalBackup.restoreAttachments(snapshot, mediaStore)
-        } else {
-            snapshot
-        }
         restoreLock.withLock {
+            val prepared = if (mediaStore != null) {
+                LocalBackup.restoreAttachments(snapshot, mediaStore, onAttachmentSaved)
+            } else {
+                snapshot
+            }
             inTransaction {
                 messagesDao.deleteAll()
                 conversationsDao.deleteAll()

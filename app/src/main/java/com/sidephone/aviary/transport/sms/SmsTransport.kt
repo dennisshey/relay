@@ -358,7 +358,7 @@ class SmsTransport(
             Telephony.Threads.getOrCreateThreadId(context, address)
         }
         val convo = upsertSmsConversation(threadId.toString(), address)
-        val rowId = repo.recordMessage(
+        val stored = repo.recordMessageWithConversation(
             MessageEntity(
                 conversationId = convo.id,
                 transportId = ID,
@@ -371,7 +371,9 @@ class SmsTransport(
             ),
             expectedConversation = convo,
         )
-        if (rowId > 0) notifyIncoming(convo, body)
+        if (stored is com.sidephone.aviary.data.RecordMessageOutcome.Inserted) {
+            notifyIncoming(stored.conversation, body)
+        }
     }
 
     /** Send a picture (and optional caption) as an MMS to the conversation's address. */
@@ -694,35 +696,51 @@ class SmsTransport(
             }
         }
         val now = System.currentTimeMillis()
+        var targetConvo = convo
+        var inserted = false
         media.forEachIndexed { i, part ->
             val path = withContext(Dispatchers.IO) { mediaStore.save(part.data, part.contentType) }
-            repo.recordMessage(
+            when (val stored = repo.recordMessageWithConversation(
                 MessageEntity(
-                    conversationId = convo.id, transportId = ID, externalId = null,
+                    conversationId = targetConvo.id, transportId = ID, externalId = null,
                     sender = address, body = if (i == 0) text else "",
                     timestamp = now + i, outgoing = false, status = MessageStatus.RECEIVED,
                     mediaPath = path, mediaType = part.contentType,
                 ),
                 countUnread = i == 0,
-                expectedConversation = convo,
-            )
+                expectedConversation = targetConvo,
+            )) {
+                is com.sidephone.aviary.data.RecordMessageOutcome.Inserted -> {
+                    targetConvo = stored.conversation
+                    if (i == 0) inserted = true
+                }
+                is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
+                    stored.conversation?.let { targetConvo = it }
+            }
         }
         if (media.isEmpty()) {
-            repo.recordMessage(
+            when (val stored = repo.recordMessageWithConversation(
                 MessageEntity(
-                    conversationId = convo.id, transportId = ID, externalId = null,
+                    conversationId = targetConvo.id, transportId = ID, externalId = null,
                     sender = address, body = text.ifBlank { "📎 MMS" }, timestamp = now,
                     outgoing = false, status = MessageStatus.RECEIVED,
                 ),
-                expectedConversation = convo,
-            )
+                expectedConversation = targetConvo,
+            )) {
+                is com.sidephone.aviary.data.RecordMessageOutcome.Inserted -> {
+                    targetConvo = stored.conversation
+                    inserted = true
+                }
+                is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
+                    stored.conversation?.let { targetConvo = it }
+            }
         }
         val preview = when {
             text.isNotBlank() -> text
             media.isNotEmpty() -> com.sidephone.aviary.data.mediaLabel(media.first().contentType)
             else -> "📎 MMS"
         }
-        notifyIncoming(convo, preview, sender = address)
+        if (inserted) notifyIncoming(targetConvo, preview, sender = address)
     }
 
     // ---- group MMS helpers -------------------------------------------------

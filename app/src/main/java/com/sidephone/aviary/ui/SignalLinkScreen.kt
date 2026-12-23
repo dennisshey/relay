@@ -1,6 +1,9 @@
 package com.sidephone.aviary.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,11 +26,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
@@ -38,11 +44,22 @@ import com.sidephone.aviary.transport.signal.SignalTransport
 @Composable
 fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
     val state by app.signalTransport.linkState.collectAsState()
+    val context = LocalContext.current
+    val compact = isCompactWidth()
+    var openError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) { app.signalTransport.beginLinking() }
+    LaunchedEffect(Unit) {
+        val current = app.signalTransport.linkState.value
+        if (current is SignalTransport.LinkState.Idle || current is SignalTransport.LinkState.Failed) {
+            app.signalTransport.beginLinking()
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
-            if (state !is SignalTransport.LinkState.Linked) {
+            val current = app.signalTransport.linkState.value
+            if (current !is SignalTransport.LinkState.Linked &&
+                current !is SignalTransport.LinkState.Registering
+            ) {
                 app.signalTransport.cancelLinking()
             }
         }
@@ -53,12 +70,12 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
         topBar = { SimpleTopBar(title = "Link Signal", onBack = onBack) },
     ) { padding ->
         BoxWithConstraints(Modifier.padding(padding).fillMaxSize()) {
-            val qrSize = minOf(maxWidth - 32.dp, maxHeight * 0.62f, 240.dp).coerceAtLeast(140.dp)
+            val qrSize = minOf(maxWidth - 32.dp, maxHeight * 0.52f, 220.dp).coerceAtLeast(132.dp)
             Column(
                 Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 10.dp else 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 when (val s = state) {
@@ -72,11 +89,37 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
 
                     is SignalTransport.LinkState.AwaitingScan -> {
                         Text(
-                            "On your primary Signal phone:\nSettings → Linked devices → Link new device",
+                            "If Signal is on this phone, open it to confirm. Otherwise scan this QR code in Signal on your other phone.",
                             textAlign = TextAlign.Center,
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                         )
-                        Spacer(Modifier.size(14.dp))
+                        Spacer(Modifier.size(if (compact) 8.dp else 12.dp))
+                        Button(
+                            onClick = {
+                                openError = null
+                                try {
+                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(s.uri))
+                                    context.startActivity(intent)
+                                } catch (_: ActivityNotFoundException) {
+                                    openError = "Signal isn't installed on this phone."
+                                } catch (_: SecurityException) {
+                                    openError = "Couldn't open Signal."
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Open in Signal")
+                        }
+                        openError?.let { msg ->
+                            Spacer(Modifier.size(6.dp))
+                            Text(
+                                msg,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                        Spacer(Modifier.size(if (compact) 10.dp else 14.dp))
                         val qr = remember(s.uri) { qrBitmap(s.uri, 512) }
                         Image(
                             bitmap = qr.asImageBitmap(),
@@ -86,10 +129,9 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
                                 .background(Color.White, RoundedCornerShape(10.dp))
                                 .padding(8.dp),
                         )
-                        Spacer(Modifier.size(12.dp))
+                        Spacer(Modifier.size(10.dp))
                         Text(
-                            "This QR code contains a one-time key generated on this phone. " +
-                                "Nothing is sent anywhere except to Signal's own servers.",
+                            "On another phone: Signal → Settings → Linked devices → Link new device.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.outline,
                             textAlign = TextAlign.Center,
@@ -102,7 +144,7 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
                         CircularProgressIndicator()
                         Spacer(Modifier.size(14.dp))
                         Text(
-                            "QR scanned — registering this device with Signal…",
+                            "Link confirmed — registering this device with Signal…",
                             textAlign = TextAlign.Center,
                             style = MaterialTheme.typography.bodyMedium,
                         )
@@ -142,6 +184,10 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
         }
     }
 }
+
+/** True if [uri] is a valid Signal linked-device deep link (`sgnl://linkdevice?uuid=...&pub_key=...`). */
+internal fun isValidSignalLinkUri(uri: String): Boolean =
+    uri.startsWith("sgnl://linkdevice?") && uri.contains("uuid=") && uri.contains("pub_key=")
 
 private fun qrBitmap(content: String, sizePx: Int): Bitmap {
     val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)

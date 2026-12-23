@@ -785,40 +785,48 @@ class SignalReceiver(
             replyToExternalId = replyToExternalId,
             replyToPreview = replyToPreview,
         )
-        var rowId = -1L
+        var storedConvo = convo
+        var insertedFirst = false
         rows.forEachIndexed { i, msg ->
-            val inserted = repo.recordMessage(
+            when (val outcome = repo.recordMessageWithConversation(
                 msg,
                 countUnread = i == 0 && !outgoing,
-                expectedConversation = convo,
-            )
-            if (i == 0) rowId = inserted
+                expectedConversation = storedConvo,
+            )) {
+                is com.sidephone.aviary.data.RecordMessageOutcome.Inserted -> {
+                    storedConvo = outcome.conversation
+                    if (i == 0) insertedFirst = true
+                }
+                is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
+                    outcome.conversation?.let { storedConvo = it }
+            }
         }
-        // Notify for genuinely new incoming messages (not our own, not re-syncs).
-        if (rowId > 0 && !outgoing) {
+        // Notify for genuinely new incoming messages (not our own, not re-syncs), using the
+        // authoritative post-restore conversation id returned by recordMessageWithConversation.
+        if (insertedFirst && !outgoing) {
             val isGroup = externalId.startsWith("group:")
             val senderName = contactNames.get(messageSender)
-                ?: if (isGroup) "Someone" else convo.title
+                ?: if (isGroup) "Someone" else storedConvo.title
             // A group message aimed at you — an @mention, or a reply to something you sent —
             // gets through even when the group is muted or filed as secondary. That is how
             // Signal itself treats mentions in a muted chat, and it is the whole point of
             // muting a busy group rather than leaving it: you still want the parts meant for
             // you. Everything else follows the usual rules — secondary groups stay quiet,
             // secondary 1:1 threads still notify, primary always notifies.
-            val muted = convo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = aimedAtMe)
+            val muted = storedConvo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = aimedAtMe)
             com.sidephone.aviary.data.Notifier.post(
-                context, convo.id,
+                context, storedConvo.id,
                 sender = senderName,
                 body = text.ifBlank { "📎 Attachment" },
                 // Group: prefer the sender's avatar, fall back to the group's.
                 avatarPath = avatarStore.path(messageSender) ?: avatarStore.path(externalId),
                 timestamp = ts,
                 isGroup = isGroup,
-                groupTitle = convo.title,
+                groupTitle = storedConvo.title,
                 muted = muted,
             )
         }
-        return convo
+        return storedConvo
     }
 
     /**

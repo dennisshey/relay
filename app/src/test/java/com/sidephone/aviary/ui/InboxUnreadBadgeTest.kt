@@ -12,15 +12,22 @@ import org.junit.Test
 class InboxUnreadBadgeTest {
 
     @Test
-    fun badgeTextIsNullForZeroAndOneAndCappedAt99Plus() {
+    fun badgeTextShowsOneThrough99AndCapsAt99Plus() {
         assertNull(formatUnreadBadge(-1))
         assertNull(formatUnreadBadge(0))
-        assertNull(formatUnreadBadge(1))
+        assertEquals("1", formatUnreadBadge(1))
         assertEquals("2", formatUnreadBadge(2))
         assertEquals("14", formatUnreadBadge(14))
         assertEquals("99", formatUnreadBadge(99))
         assertEquals("99+", formatUnreadBadge(100))
         assertEquals("99+", formatUnreadBadge(250))
+    }
+
+    @Test
+    fun signalLinkUriValidationAcceptsProvisioningLinksOnly() {
+        assertEquals(true, isValidSignalLinkUri("sgnl://linkdevice?uuid=abc-123&pub_key=XYZ"))
+        assertEquals(false, isValidSignalLinkUri("https://signal.org/linkdevice?uuid=abc&pub_key=XYZ"))
+        assertEquals(false, isValidSignalLinkUri("sgnl://linkdevice?uuid=abc"))
     }
 
     @Test

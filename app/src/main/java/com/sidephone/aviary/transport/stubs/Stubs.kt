@@ -969,7 +969,7 @@ class IMessageTransport(
                 m?.startsWith("video/") != true && com.sidephone.aviary.data.CafAudio.isCaf(java.io.File(mediaPath))
             ) "audio/x-caf" else m
         }
-        val rowId = repo.recordMessage(
+        val stored = repo.recordMessageWithConversation(
             MessageEntity(
                 conversationId = convo.id,
                 transportId = id,
@@ -986,25 +986,26 @@ class IMessageTransport(
             ),
             expectedConversation = convo,
         )
-        if (rowId > 0 && !fromMe) {
+        if (stored is com.sidephone.aviary.data.RecordMessageOutcome.Inserted && !fromMe) {
+            val targetConvo = stored.conversation
             val isGroup = groupKey != null
             val mentioned = msg.optBoolean("mentioned", false)
             // Secondary groups notify only when you're @mentioned; secondary 1:1 threads still
             // notify for every message; primary always notifies.
-            val muted = convo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = mentioned)
+            val muted = targetConvo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = mentioned)
             val senderName = if (isGroup) (resolveContact(sender).first ?: cleanHandle(sender)) else desiredTitle
             // Cache the member's name so the group bubble labels them by name, not a raw handle.
             if (isGroup) resolveContact(sender).first?.let {
                 (context as? com.sidephone.aviary.RelayApp)?.contactNames?.put(cleanHandle(sender), it)
             }
             com.sidephone.aviary.data.Notifier.post(
-                context, convo.id,
+                context, targetConvo.id,
                 sender = senderName,
                 body = text.ifBlank { "📎 Attachment" },
                 avatarPath = avatarStore.path(avatarKey),
                 timestamp = timestamp,
                 isGroup = isGroup,
-                groupTitle = (cvName ?: convo.groupName)?.takeIf { it.isNotBlank() } ?: convo.title,
+                groupTitle = (cvName ?: targetConvo.groupName)?.takeIf { it.isNotBlank() } ?: targetConvo.title,
                 muted = muted,
             )
         }
