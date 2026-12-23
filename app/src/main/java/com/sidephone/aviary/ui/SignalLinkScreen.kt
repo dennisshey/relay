@@ -70,7 +70,7 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
         topBar = { SimpleTopBar(title = "Link Signal", onBack = onBack) },
     ) { padding ->
         BoxWithConstraints(Modifier.padding(padding).fillMaxSize()) {
-            val qrSize = minOf(maxWidth - 32.dp, maxHeight * 0.52f, 220.dp).coerceAtLeast(132.dp)
+            val qrSize = minOf(maxWidth - 32.dp, maxHeight * 0.28f, 140.dp).coerceAtLeast(84.dp)
             Column(
                 Modifier
                     .fillMaxSize()
