@@ -632,7 +632,7 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(
-                                        target.title,
+                                        target.displayTitle,
                                         modifier = Modifier.fillMaxWidth(),
                                         textAlign = androidx.compose.ui.text.style.TextAlign.Start,
                                     )

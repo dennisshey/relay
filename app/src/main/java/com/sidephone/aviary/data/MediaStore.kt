@@ -74,12 +74,15 @@ class MediaStore(context: Context) {
         }
     }
 
-    private fun extensionFor(contentType: String?): String = when {
-        contentType == null -> "bin"
-        contentType.startsWith("image/") -> contentType.substringAfter('/').substringBefore('+')
-        contentType.startsWith("video/") -> contentType.substringAfter('/')
-        contentType.startsWith("audio/") -> contentType.substringAfter('/')
-        else -> "bin"
+    private fun extensionFor(contentType: String?): String {
+        val mime = contentType?.substringBefore(';')?.trim()?.lowercase() ?: return "bin"
+        return when {
+            mime == "text/vcard" || mime == "text/x-vcard" -> "vcf"
+            mime.startsWith("image/") -> mime.substringAfter('/').substringBefore('+')
+            mime.startsWith("video/") -> mime.substringAfter('/').substringBefore('+')
+            mime.startsWith("audio/") -> mime.substringAfter('/').substringBefore('+')
+            else -> "bin"
+        }
     }
 
     companion object {

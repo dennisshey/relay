@@ -77,6 +77,11 @@
             android:name=".transport.sms.MmsSentReceiver"
             android:exported="false" />
 
+        <!-- Result of a platform SMS send / delivery report -->
+        <receiver
+            android:name=".transport.sms.SmsStatusReceiver"
+            android:exported="false" />
+
         <!-- Notification inline Reply / Mark-As-Read actions -->
         <receiver
             android:name=".data.NotificationActionReceiver"

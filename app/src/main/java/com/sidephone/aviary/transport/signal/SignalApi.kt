@@ -70,7 +70,7 @@ class SignalApi(
         client.newCall(request).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                android.util.Log.w("SignalApi", "link failed HTTP ${resp.code}: $text")
+                android.util.Log.w("SignalApi", "link failed HTTP ${resp.code}")
             }
             check(resp.isSuccessful) { "link failed: HTTP ${resp.code} $text" }
             val json = JSONObject(text)

@@ -91,6 +91,52 @@ class MmsSentReceiver : BroadcastReceiver() {
     }
 }
 
+/** Fired by the platform when an outbound SMS part finishes sending or is delivered. */
+class SmsStatusReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val app = context.applicationContext as RelayApp
+        val rowId = intent.getLongExtra(EXTRA_ROW, -1L)
+        if (rowId < 0) return
+        val part = intent.getIntExtra(EXTRA_PART, 0)
+        val total = intent.getIntExtra(EXTRA_PARTS, 1)
+        val ok = resultCode == android.app.Activity.RESULT_OK
+        val pending = goAsync()
+        app.appScope.launch {
+            try {
+                when (intent.action) {
+                    ACTION_SENT -> app.smsTransport.onSmsSent(rowId, part, total, ok)
+                    ACTION_DELIVERED -> {
+                        val delivered = ok && isSmsDelivered(
+                            intent.getByteArrayExtra("pdu"),
+                            intent.getStringExtra("format"),
+                        )
+                        app.smsTransport.onSmsDelivered(rowId, part, total, delivered)
+                    }
+                }
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    private fun isSmsDelivered(pdu: ByteArray?, format: String?): Boolean {
+        if (pdu == null) return true
+        val status = runCatching {
+            android.telephony.SmsMessage.createFromPdu(pdu, format)?.status
+        }.getOrNull() ?: return true
+        // GSM TP-Status 0x00..0x1F = completed; CDMA error class (upper 16 bits) 0 = ok.
+        return (status ushr 16) == 0 && (status and 0xFF) < 0x20
+    }
+
+    companion object {
+        const val ACTION_SENT = "com.sidephone.aviary.SMS_SENT"
+        const val ACTION_DELIVERED = "com.sidephone.aviary.SMS_DELIVERED"
+        const val EXTRA_ROW = "row"
+        const val EXTRA_PART = "part"
+        const val EXTRA_PARTS = "parts"
+    }
+}
+
 /**
  * Required by the default-SMS-app role: lets the dialer's "reply with message"
  * quick-responses send through us.

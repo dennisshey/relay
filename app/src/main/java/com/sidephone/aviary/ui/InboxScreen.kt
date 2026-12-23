@@ -140,9 +140,13 @@ fun InboxScreen(
             val searching = query.isNotBlank()
             // Content search: also match conversations whose message bodies contain the query.
             val contentMatches by androidx.compose.runtime.produceState(emptySet<Long>(), query) {
-                value = if (query.isBlank()) emptySet()
-                else runCatching { app.repository.searchMessageConversations(query).toSet() }
-                    .getOrDefault(emptySet())
+                if (query.isBlank()) {
+                    value = emptySet()
+                } else {
+                    kotlinx.coroutines.delay(250)
+                    value = runCatching { app.repository.searchMessageConversations(query).toSet() }
+                        .getOrDefault(emptySet())
+                }
             }
             val shown = if (searching) {
                 conversations.filter {

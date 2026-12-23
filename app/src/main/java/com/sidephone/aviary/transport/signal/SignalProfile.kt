@@ -46,7 +46,7 @@ class SignalProfile(
         val avatarPath = json.optString("avatar", "").ifEmpty { null }
         val avatar = avatarPath?.let { downloadAvatar(it, profileKey) }
         Info(name, avatar)
-    }.onFailure { Log.w("SignalProfile", "profile fetch failed for $aci: ${it.message}") }
+    }.onFailure { Log.w("SignalProfile", "profile fetch failed: ${it.javaClass.simpleName}") }
         .getOrDefault(Info(null, null))
 
     private fun downloadAvatar(path: String, profileKey: ByteArray): ByteArray? {

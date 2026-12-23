@@ -361,7 +361,9 @@ class InstagramTransport(
         val repliedTo = item.optJSONObject("replied_to_message")
         val replyToExternalId = repliedTo?.optString("item_id")?.ifBlank { null }
         val replyToPreview = repliedTo?.let { rt ->
-            rt.optString("text").ifBlank { null } ?: render(rt)?.body?.ifBlank { "📷 Media" }
+            rt.optString("text").ifBlank { null } ?: render(rt)?.let {
+                it.body.ifBlank { if (it.audioUrl != null) "🎤 Voice message" else "📷 Media" }
+            }
         }?.take(90)
         if (repliedTo == null) {
             val replyKeys = item.keys().asSequence().filter { it.contains("repl", true) }.toList()
@@ -369,13 +371,23 @@ class InstagramTransport(
         }
 
         // Reels/videos stream from the CDN url (no big download); we only pull the small thumbnail
-        // as a poster. Photos download as a still. mediaUrl carries the streamable video.
-        var mediaPath: String? = null   // local poster/still
+        // as a poster. Photos and voice notes download locally. mediaUrl carries streamable video.
+        var mediaPath: String? = null   // local poster/still/audio
         var mediaType: String? = null
         var mediaUrl: String? = null    // remote streamable video
+        var body = r.body
         r.imageUrl?.let { url -> api.download(url)?.let { mediaPath = mediaStore.save(it, "image/jpeg") } }
         if (r.videoUrl != null) {
             mediaType = "video/mp4"; mediaUrl = r.videoUrl
+        } else if (r.audioUrl != null) {
+            val bytes = api.download(r.audioUrl)
+            if (bytes != null) {
+                val mime = audioMimeFor(r.audioUrl)
+                mediaPath = mediaStore.save(bytes, mime)
+                mediaType = mime
+            } else {
+                body = "🎤 Voice message"
+            }
         } else if (mediaPath != null) {
             mediaType = "image/jpeg"
         }
@@ -384,7 +396,7 @@ class InstagramTransport(
             MessageEntity(
                 conversationId = convo.id, transportId = ID, externalId = itemId,
                 sender = sender,
-                body = r.body, timestamp = timestamp, outgoing = fromMe,
+                body = body, timestamp = timestamp, outgoing = fromMe,
                 status = if (fromMe) MessageStatus.SENT else MessageStatus.RECEIVED,
                 mediaPath = mediaPath, mediaType = mediaType, mediaUrl = mediaUrl,
                 replyToExternalId = replyToExternalId, replyToPreview = replyToPreview,
@@ -394,7 +406,7 @@ class InstagramTransport(
             val senderName = if (isGroup) contactNames.get(sender) ?: sender else convo.title
             com.sidephone.aviary.data.Notifier.post(
                 context, convo.id, sender = senderName,
-                body = r.body.ifBlank { if (mediaPath != null) "📷 Photo" else "New message" },
+                body = body.ifBlank { com.sidephone.aviary.data.mediaLabel(mediaType).ifBlank { "New message" } },
                 avatarPath = if (isGroup) avatarStore.path(sender) ?: avatarStore.path(convo.externalId)
                     else avatarStore.path(convo.externalId),
                 timestamp = timestamp,
@@ -484,10 +496,15 @@ class InstagramTransport(
         repo.setReactionsByExternal(ID, itemId, if (map.length() == 0) null else map.toString())
     }
 
-    private data class Rendered(val body: String, val imageUrl: String? = null, val videoUrl: String? = null)
+    private data class Rendered(
+        val body: String,
+        val imageUrl: String? = null,
+        val videoUrl: String? = null,
+        val audioUrl: String? = null,
+    )
 
-    /** Map an inbox item to text + an optional thumbnail/video URL, or null to skip system items. */
-    private fun render(item: JSONObject): Rendered? = when (item.optString("item_type")) {
+    /** Map an inbox item to text + optional media URLs, or null to skip thread/system events. */
+    private fun render(item: JSONObject): Rendered? = when (val type = item.optString("item_type")) {
         "text" -> Rendered(item.optString("text"))
         "link" -> Rendered(item.optJSONObject("link")?.optString("text").orEmptyIf() ?: "🔗 Link")
         "like" -> Rendered("❤️")
@@ -497,7 +514,12 @@ class InstagramTransport(
             item.optJSONObject("animated_media")?.optJSONObject("images")
                 ?.optJSONObject("fixed_height")?.optString("url").orEmptyIf(),
         )
-        "voice_media" -> Rendered("🎤 Voice message")
+        "voice_media" -> {
+            val vm = item.optJSONObject("voice_media")
+            val audioUrl = vm?.optJSONObject("media")?.optJSONObject("audio")?.optString("audio_src").orEmptyIf()
+                ?: vm?.optJSONObject("audio")?.optString("audio_src").orEmptyIf()
+            Rendered(if (audioUrl != null) "" else "🎤 Voice message", audioUrl = audioUrl)
+        }
         "media_share" -> shared(item.optJSONObject("media_share"), "📷 Shared a post")
         "clip" -> shared(item.optJSONObject("clip")?.optJSONObject("clip"), "🎬 Reel")
         "story_share" -> shared(item.optJSONObject("story_share")?.optJSONObject("media"), "📖 Shared a story")
@@ -507,7 +529,21 @@ class InstagramTransport(
             Rendered("↩️ $note", imageOf(rs?.optJSONObject("media")), videoOf(rs?.optJSONObject("media")))
         }
         "xma_media_share", "xma_reel_share", "xma_story_share", "clip_share" -> xma(item)
-        else -> null
+        else -> if (isSkippedItemType(type)) null else Rendered("Unsupported message")
+    }
+
+    private fun isSkippedItemType(type: String): Boolean =
+        type in SKIPPED_ITEM_TYPES || type.endsWith("_action_log")
+
+    private fun audioMimeFor(url: String): String {
+        val path = url.substringBefore('?').lowercase()
+        return when {
+            path.endsWith(".ogg") || path.endsWith(".oga") || path.endsWith(".opus") -> "audio/ogg"
+            path.endsWith(".mp3") -> "audio/mpeg"
+            path.endsWith(".wav") -> "audio/wav"
+            path.endsWith(".aac") -> "audio/aac"
+            else -> "audio/mp4"
+        }
     }
 
     /** Best thumbnail URL from a media node (photo, reel, shared post, carousel). */
@@ -699,5 +735,19 @@ class InstagramTransport(
         const val ID = "instagram"
         private const val TAG = "InstagramTransport"
         val TwoFactorNeeded = IllegalStateException("two_factor_required")
+        /** Thread/system events that are not user messages and should remain skipped. */
+        private val SKIPPED_ITEM_TYPES = setOf(
+            "",
+            "action_log",
+            "thread_activity",
+            "thread_context",
+            "change_thread_name",
+            "change_thread_theme",
+            "add_users",
+            "remove_users",
+            "leave_thread",
+            "shh_mode",
+            "vanish_mode",
+        )
     }
 }

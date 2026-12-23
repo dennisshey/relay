@@ -268,7 +268,7 @@ class SignalSender(
             val text = resp.body?.string().orEmpty()
             check(resp.isSuccessful) { "retry receipt HTTP ${resp.code}: $text" }
         }
-        Log.i(TAG, "sent retry receipt to $senderAci.$senderDevice for ts=$originalTimestamp")
+        Log.i(TAG, "sent retry receipt for ts=$originalTimestamp")
     }
 
     /** Encrypt one padded Content for each of a recipient's devices and post it. */

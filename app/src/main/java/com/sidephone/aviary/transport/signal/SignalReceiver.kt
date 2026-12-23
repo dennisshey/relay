@@ -138,13 +138,6 @@ class SignalReceiver(
                         diagnosticsRun = true
                         topUpPreKeysIfLow()
                         backfillNames()
-                        scope.launch(Dispatchers.IO) {
-                            val who = runCatching {
-                                SignalApi(SignalTrust.okHttpClient(context))
-                                    .debugGet(account.authToken(), "/v1/accounts/whoami")
-                            }.getOrElse { "err:${it.message}" }
-                            Log.i("SignalReply", "whoami=$who  storedAci=${account.aci} pni=${account.pni}")
-                        }
                     }
                 }
 
@@ -569,7 +562,7 @@ class SignalReceiver(
 
         val aci = senderAci ?: return
         if (!retriedEnvelopes.add("$aci.$senderDevice:$sentTimestamp")) return // once per message
-        Log.i(TAG, "decrypt failed (${error.javaClass.simpleName}); retry receipt -> $aci.$senderDevice")
+        Log.i(TAG, "decrypt failed (${error.javaClass.simpleName}); sending retry receipt")
         scope.launch(Dispatchers.IO) {
             SignalSender(store, account, SignalTrust.okHttpClient(context))
                 .sendRetryReceipt(
@@ -617,8 +610,8 @@ class SignalReceiver(
         }
 
         val text = MiniProto.stringField(dm, 1) // body
-        val attachment = MiniProto.bytesField(dm, 2) // attachments (first)
-        if (text == null && attachment == null) return
+        val attachmentBytes = dm.mapNotNull { if (it.number == 2) it.bytes else null }
+        if (text == null && attachmentBytes.isEmpty()) return
 
         // Quote (DataMessage.quote, field 8): this message replies to another. The quote
         // carries the original's timestamp (1), author (3), and a text snapshot (4).
@@ -641,16 +634,16 @@ class SignalReceiver(
         val profileKey = MiniProto.bytesField(dm, 6)
         val ts = MiniProto.varintField(dm, 7) ?: serverTimestamp
 
-        var mediaPath: String? = null
-        var mediaType: String? = null
-        if (attachment != null) {
+        val downloaded = mutableListOf<Pair<String, String?>>()
+        if (attachmentBytes.isNotEmpty()) {
             val attachments = SignalAttachments(SignalTrust.okHttpClient(context))
-            val pointer = attachments.parse(attachment)
-            attachments.download(pointer, context.cacheDir)?.let { file ->
-                try {
-                    mediaPath = mediaStore.importFile(file, pointer.contentType).absolutePath
-                    mediaType = pointer.contentType
-                } finally { file.delete() }
+            for (raw in attachmentBytes) {
+                val pointer = attachments.parse(raw)
+                attachments.download(pointer, context.cacheDir)?.let { file ->
+                    try {
+                        downloaded += mediaStore.importFile(file, pointer.contentType).absolutePath to pointer.contentType
+                    } finally { file.delete() }
+                }
             }
         }
 
@@ -695,7 +688,7 @@ class SignalReceiver(
                 title = "Signal group", address = "group",
                 messageSender = msgSender, messageExternalId = msgExternalId,
                 text = renderedText, ts = ts, outgoing = outgoing,
-                mediaPath = mediaPath, mediaType = mediaType,
+                attachments = downloaded,
                 replyToExternalId = replyToExternalId, replyToPreview = replyToPreview,
                 aimedAtMe = aimedAtMe,
             )
@@ -709,7 +702,7 @@ class SignalReceiver(
                 address = fromE164 ?: convoAci,
                 messageSender = msgSender, messageExternalId = msgExternalId,
                 text = renderedText, ts = ts, outgoing = outgoing,
-                mediaPath = mediaPath, mediaType = mediaType,
+                attachments = downloaded,
                 replyToExternalId = replyToExternalId, replyToPreview = replyToPreview,
                 aimedAtMe = aimedAtMe,
             )
@@ -747,7 +740,7 @@ class SignalReceiver(
         externalId: String, title: String, address: String,
         messageSender: String, messageExternalId: String,
         text: String, ts: Long, outgoing: Boolean,
-        mediaPath: String? = null, mediaType: String? = null,
+        attachments: List<Pair<String, String?>> = emptyList(),
         replyToExternalId: String? = null, replyToPreview: String? = null,
         /** The message @mentions you or replies to something you sent. */
         aimedAtMe: Boolean = false,
@@ -759,22 +752,42 @@ class SignalReceiver(
             title = title,
             category = InboxCategory.PRIMARY,
         )
+        val status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED
+        val first = attachments.firstOrNull()
         val rowId = repo.recordMessage(
             MessageEntity(
                 conversationId = convo.id,
                 transportId = SignalTransport.ID,
-                externalId = messageExternalId,
+                externalId = signalAttachmentExternalId(messageExternalId, 0),
                 sender = messageSender,
                 body = text,
                 timestamp = ts,
                 outgoing = outgoing,
-                status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED,
-                mediaPath = mediaPath,
-                mediaType = mediaType,
+                status = status,
+                mediaPath = first?.first,
+                mediaType = first?.second,
                 replyToExternalId = replyToExternalId,
                 replyToPreview = replyToPreview,
             )
         )
+        for (i in 1 until attachments.size) {
+            val (path, type) = attachments[i]
+            repo.recordMessage(
+                MessageEntity(
+                    conversationId = convo.id,
+                    transportId = SignalTransport.ID,
+                    externalId = signalAttachmentExternalId(messageExternalId, i),
+                    sender = messageSender,
+                    body = "",
+                    timestamp = ts + i,
+                    outgoing = outgoing,
+                    status = status,
+                    mediaPath = path,
+                    mediaType = type,
+                ),
+                countUnread = false,
+            )
+        }
         // Notify for genuinely new incoming messages (not our own, not re-syncs).
         if (rowId > 0 && !outgoing) {
             val isGroup = externalId.startsWith("group:")
@@ -959,3 +972,7 @@ class SignalReceiver(
         )
     }
 }
+
+/** Unique externalId per attachment in a multi-attachment Signal DataMessage. */
+internal fun signalAttachmentExternalId(baseExternalId: String, index: Int): String =
+    if (index == 0) baseExternalId else "$baseExternalId#$index"

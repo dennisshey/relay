@@ -105,7 +105,7 @@ class IMessageTransport(
                 if (res != null && res.optBoolean("ok")) {
                     return res.optBoolean("reachable").also { reachCache[handle] = it }
                 }
-                Log.w(TAG, "reachability lookup for $handle failed: ${res?.optString("error")}")
+                Log.w(TAG, "reachability lookup failed: ${res?.optString("error")}")
             }
             if (i < attempts - 1) delay(700L * (i + 1))
         }
@@ -181,9 +181,8 @@ class IMessageTransport(
                 is InitResult.Error -> return@withContext fail(init.message).let { Result.failure(Exception(init.message)) }
                 else -> {}
             }
-            val rawLogin = ImessageNative.nativeLogin(email, password)
-            Log.i(TAG, "nativeLogin => $rawLogin")
-            val res = json(rawLogin)
+            val res = json(ImessageNative.nativeLogin(email, password))
+            Log.i(TAG, "nativeLogin ok=${res.optBoolean("ok")} state=${res.optString("state")}")
             if (!res.optBoolean("ok")) return@withContext fail(res.optString("error")).let {
                 Result.failure(Exception(res.optString("error")))
             }
@@ -199,9 +198,8 @@ class IMessageTransport(
         }
 
     suspend fun submit2fa(code: String): Result<SetupState> = withContext(Dispatchers.IO) {
-        val raw = ImessageNative.nativeSubmit2fa(code)
-        Log.i(TAG, "nativeSubmit2fa => $raw")
-        val res = json(raw)
+        val res = json(ImessageNative.nativeSubmit2fa(code))
+        Log.i(TAG, "nativeSubmit2fa ok=${res.optBoolean("ok")} state=${res.optString("state")}")
         if (!res.optBoolean("ok")) return@withContext fail(res.optString("error")).let {
             Result.failure(Exception(res.optString("error")))
         }
@@ -407,7 +405,7 @@ class IMessageTransport(
             current?.optString("record") == profile.optString("record") &&
                 current.optString("key") == profile.optString("key") -> return
             else -> {
-                Log.i(TAG, "learned Name and Photo keys ($how) record=${profile.optString("record")}")
+                Log.i(TAG, "learned Name and Photo keys ($how)")
                 prefs.edit().putString(KEY_MY_PROFILE, profile.toString()).apply()
             }
         }
@@ -420,8 +418,8 @@ class IMessageTransport(
         if (stored != null) {
             runCatching { ImessageNative.nativeSetProfile(stored) }
         } else {
-            val res = runCatching { ImessageNative.nativeRequestProfile() }.getOrNull()
-            Log.i(TAG, "requested Name and Photo keys from own devices: $res")
+            val ok = runCatching { json(ImessageNative.nativeRequestProfile()).optBoolean("ok") }.getOrDefault(false)
+            Log.i(TAG, "requested Name and Photo keys from own devices ok=$ok")
         }
     }
 
@@ -702,7 +700,6 @@ class IMessageTransport(
     private fun startPolling() {
         if (pollJob?.isActive == true) return
         pollJob = scope.launch(Dispatchers.IO) {
-            Log.i(TAG, "iMessage handles: ${ImessageNative.nativeHandles()}")
             // One-time cleanup: collapse duplicate threads that resolve to the same contact
             // (e.g. a person reached by both email and phone) into a single contact-keyed thread.
             runCatching { mergeDuplicateContactThreads() }
@@ -721,8 +718,10 @@ class IMessageTransport(
             // exercised at registration, so a regression there would otherwise stay hidden
             // until a re-register failed. Runs once per install, then never again.
             if (!prefs.getBoolean(KEY_NAC_CHECKED, false)) {
-                runCatching { Log.i(TAG, "nativeTestNac => ${ImessageNative.nativeTestNac()}") }
-                    .onFailure { Log.e(TAG, "nac self-test", it) }
+                runCatching {
+                    val ok = json(ImessageNative.nativeTestNac()).optBoolean("ok")
+                    Log.i(TAG, "nativeTestNac ok=$ok")
+                }.onFailure { Log.e(TAG, "nac self-test", it) }
                 prefs.edit().putBoolean(KEY_NAC_CHECKED, true).apply()
             }
             // One-time repair: drop the contact photo earlier builds saved as a group thread's
@@ -739,7 +738,6 @@ class IMessageTransport(
                     val res = json(ImessageNative.nativePoll(30_000))
                     if (res.optBoolean("ok")) {
                         if (!res.optBoolean("empty", true)) {
-                            Log.i(TAG, "poll msg: $res")
                             handleIncoming(res)
                         }
                     } else {
@@ -860,10 +858,10 @@ class IMessageTransport(
             if (raw != null) {
                 val existing = repo.conversationByExternal(id, convoKey)
                 if (existing == null) {
-                    Log.i(TAG, "rekey raw thread ${raw.id} ('$chat') -> '$convoKey'")
+                    Log.i(TAG, "rekey raw thread ${raw.id}")
                     repo.setConversationExternalId(raw.id, convoKey)
                 } else if (existing.id != raw.id) {
-                    Log.i(TAG, "fold raw thread ${raw.id} ('$chat') into ${existing.id} ('$convoKey')")
+                    Log.i(TAG, "fold raw thread ${raw.id} into ${existing.id}")
                     repo.mergeConversations(existing.id, raw.id)
                 }
             }
@@ -880,11 +878,11 @@ class IMessageTransport(
         val natural = if (byGroupId != null) {
             val byKey = repo.conversationByExternal(id, convoKey)
             if (byKey != null && byKey.id != byGroupId.id) {
-                Log.i(TAG, "fold group thread ${byKey.id} ('$convoKey') into ${byGroupId.id} (gid $incomingGroupId)")
+                Log.i(TAG, "fold group thread ${byKey.id} into ${byGroupId.id}")
                 repo.mergeConversations(byGroupId.id, byKey.id)
             }
             if (byGroupId.externalId != convoKey) {
-                Log.i(TAG, "group ${byGroupId.id} membership changed: '${byGroupId.externalId}' -> '$convoKey'")
+                Log.i(TAG, "group ${byGroupId.id} membership changed")
                 repo.setConversationExternalId(byGroupId.id, convoKey)
             }
             repo.getConversation(byGroupId.id) ?: byGroupId
@@ -951,7 +949,7 @@ class IMessageTransport(
         // we find its row sitting somewhere else, move it home. recordMessage below then no-ops on
         // the duplicate, so nothing is counted or notified twice.
         if (groupKey != null && guid != null && repo.relocateMessage(id, guid, convo.id)) {
-            Log.i(TAG, "relocated $guid into group thread ${convo.id} ('$groupKey')")
+            Log.i(TAG, "relocated message into group thread ${convo.id}")
         }
         val replyTo = msg.optStringOrNull("reply_to")
         val replyPreview = replyTo?.let { repo.bodyForExternal(id, it) }
@@ -1236,7 +1234,7 @@ class IMessageTransport(
             val target = group.firstOrNull { it.externalId == key }
                 ?: group.maxByOrNull { it.lastMessageAt } ?: continue
             for (c in group) if (c.id != target.id) {
-                Log.i(TAG, "merging convo ${c.id} ('${c.externalId}') into ${target.id} ('$key')")
+                Log.i(TAG, "merging convo ${c.id} into ${target.id}")
                 repo.mergeConversations(target.id, c.id)
             }
             if (target.externalId != key) repo.setConversationExternalId(target.id, key)
@@ -1258,8 +1256,10 @@ class IMessageTransport(
             val res = json(ImessageNative.nativeInit(macConfig, libDir, configDir))
             initialized = res.optBoolean("ok")
             if (initialized) {
-                try { Log.i(TAG, "nativeTestAnisette => ${ImessageNative.nativeTestAnisette()}") }
-                catch (t: Throwable) { Log.e(TAG, "anisette test", t) }
+                try {
+                    val ok = json(ImessageNative.nativeTestAnisette()).optBoolean("ok")
+                    Log.i(TAG, "nativeTestAnisette ok=$ok")
+                } catch (t: Throwable) { Log.e(TAG, "anisette test", t) }
             }
             when {
                 !res.optBoolean("ok") -> InitResult.Error(res.optString("error"))

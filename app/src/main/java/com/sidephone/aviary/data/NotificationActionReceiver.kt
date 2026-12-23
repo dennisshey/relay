@@ -16,7 +16,17 @@ class NotificationActionReceiver : BroadcastReceiver() {
         when (intent.action) {
             ACTION_MARK_READ -> {
                 Notifier.cancel(context, convoId)
-                app.appScope.launch { app.repository.markRead(convoId) }
+                val pending = goAsync()
+                app.appScope.launch {
+                    try {
+                        app.repository.markRead(convoId)
+                        app.repository.getConversation(convoId)?.let { convo ->
+                            runCatching { app.transports.byId(convo.transportId)?.markConversationRead(convo) }
+                        }
+                    } finally {
+                        pending.finish()
+                    }
+                }
             }
             ACTION_REPLY -> {
                 val text = RemoteInput.getResultsFromIntent(intent)
@@ -26,15 +36,21 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 }
                 val pending = goAsync()
                 app.appScope.launch {
+                    var sent = false
                     try {
                         val convo = app.repository.getConversation(convoId)
                         if (convo != null) {
-                            app.router.resolve(convo).sendText(convo, text)
-                            app.repository.markRead(convoId)
+                            val result = runCatching { app.router.resolve(convo).sendText(convo, text) }
+                                .getOrElse { Result.failure(it) }
+                            sent = result.isSuccess
+                            if (sent) {
+                                app.repository.markRead(convoId)
+                                runCatching { app.transports.byId(convo.transportId)?.markConversationRead(convo) }
+                            }
                         }
                     } finally {
-                        // Clear the notification (removes the RemoteInput spinner too).
-                        Notifier.cancel(context, convoId)
+                        if (sent) Notifier.cancel(context, convoId)
+                        else Notifier.repost(context, convoId)
                         pending.finish()
                     }
                 }

@@ -76,7 +76,7 @@ object LinkPreviews {
                 }
                 parseHtml(html, url)
             }
-        }.onFailure { Log.i(TAG, "preview fetch failed for $url: ${it.message}") }.getOrNull()
+        }.onFailure { Log.i(TAG, "preview fetch failed: ${it.javaClass.simpleName}") }.getOrNull()
     }
 
     /** Pull card metadata out of a page. Separated from the fetch so it can be tested directly. */

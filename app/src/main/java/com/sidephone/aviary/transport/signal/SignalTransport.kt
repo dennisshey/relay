@@ -613,7 +613,7 @@ class SignalTransport(
                 val qrUri = "sgnl://linkdevice?uuid=" +
                     URLEncoder.encode(uuid, "UTF-8") +
                     "&pub_key=" + URLEncoder.encode(pubKey, "UTF-8")
-                Log.i(TAG, "provisioning uuid=$uuid qr=$qrUri")
+                Log.i(TAG, "provisioning address received")
                 _linkState.value = LinkState.AwaitingScan(qrUri)
             }
 

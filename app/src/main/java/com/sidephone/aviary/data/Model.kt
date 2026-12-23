@@ -336,8 +336,8 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun byId(id: Long): MessageEntity?
 
-    /** Conversations containing a message whose body matches [q] — content search for the inbox. */
-    @Query("SELECT DISTINCT conversationId FROM messages WHERE body LIKE '%' || :q || '%'")
+    /** Conversations containing a message whose body matches [q] (escaped with '\'). */
+    @Query("SELECT DISTINCT conversationId FROM messages WHERE body LIKE '%' || :q || '%' ESCAPE '\\'")
     suspend fun conversationIdsMatching(q: String): List<Long>
 
     /** Distinct ACIs of people seen in your Signal group chats — to start a 1:1 with a member. */

@@ -285,7 +285,7 @@ class InstagramApi(
                 account.sessionSurface = surface.name.lowercase()
                 // A website cookie must not be sent with a leftover mobile bearer.
                 if (surface == InstagramLogin.SessionSurface.WEB) account.authorization = null
-                Log.i(TAG, "logged in as ${account.username} (${account.userId})")
+                Log.i(TAG, "logged in")
                 LoginResult.Success
             }
             is InstagramLogin.Classified.TwoFactor -> LoginResult.TwoFactor(
@@ -413,7 +413,7 @@ class InstagramApi(
             val payload = json.optJSONObject("payload")
             val itemId = payload?.optString("item_id")?.ifBlank { null }
             val threadId = payload?.optString("thread_id")?.ifBlank { null }
-            Log.i(TAG, "sendTextToUser ok user=$userId item_id=$itemId thread=$threadId")
+            Log.i(TAG, "sendTextToUser ok")
             return NewThreadSend(itemId, threadId)
         }
     }
@@ -578,7 +578,7 @@ class InstagramApi(
             }
             // payload.item_id identifies the message so the poll can dedup it.
             val itemId = json.optJSONObject("payload")?.optString("item_id")?.ifBlank { null }
-            Log.i(TAG, "sendText ok thread=$threadId item_id=$itemId reply=${!repliedToItemId.isNullOrBlank()}")
+            Log.i(TAG, "sendText ok reply=${!repliedToItemId.isNullOrBlank()}")
             return itemId
         }
     }

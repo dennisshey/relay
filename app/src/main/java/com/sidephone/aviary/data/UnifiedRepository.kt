@@ -275,7 +275,7 @@ class UnifiedRepository(private val db: AviaryDatabase) {
 
     /** Conversation ids whose messages contain [query] — content search for the inbox. */
     suspend fun searchMessageConversations(query: String): List<Long> =
-        db.messages().conversationIdsMatching(query)
+        db.messages().conversationIdsMatching(escapeLikeQuery(query))
 
     /** Body of a message identified by its transport-local id, for reply previews. */
     suspend fun bodyForExternal(transportId: String, externalId: String): String? =
@@ -357,6 +357,10 @@ internal fun withFirstAttemptAt(message: MessageEntity, now: Long = System.curre
     val started = message.timestamp.takeIf { it > 0L } ?: now
     return message.copy(firstAttemptAt = started)
 }
+
+/** Escape SQLite LIKE wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'`. */
+internal fun escapeLikeQuery(query: String): String =
+    query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 /** Inbox preview label for an attachment-only message. */
 fun mediaLabel(mediaType: String?): String = when {
