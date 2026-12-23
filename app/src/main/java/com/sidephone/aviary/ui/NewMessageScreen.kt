@@ -200,10 +200,19 @@ fun NewMessageScreen(app: RelayApp, onOpenThread: (Long) -> Unit, onBack: () -> 
                         onOpenThread = onOpenThread,
                         onStartNew = { run { app.signalTransport.startConversation(it) } },
                         onStartAci = { aci, name -> run { app.signalTransport.startWithAci(aci, name) } },
+                        onStartGroup = { members, name ->
+                            run { app.signalTransport.startGroup(members, name) }
+                        },
                     )
-                    NewChatNetwork.INSTAGRAM -> InstagramPicker(app, query, busy) { u ->
-                        run { app.instagramTransport.startConversationWithUser(u.pk, u.username) }
-                    }
+                    NewChatNetwork.INSTAGRAM -> InstagramPicker(
+                        app = app,
+                        query = query,
+                        busy = busy,
+                        onPick = { u -> run { app.instagramTransport.startConversationWithUser(u.pk, u.username) } },
+                        onStartGroup = { users, name ->
+                            run { app.instagramTransport.startGroup(users, name) }
+                        },
+                    )
                 }
             }
         }
@@ -323,6 +332,8 @@ private fun MessagesPicker(
     }
 }
 
+private data class SignalGroupCandidate(val id: String, val label: String)
+
 @Composable
 private fun SignalPicker(
     app: RelayApp,
@@ -331,6 +342,7 @@ private fun SignalPicker(
     onOpenThread: (Long) -> Unit,
     onStartNew: (String) -> Unit,
     onStartAci: (String, String) -> Unit,
+    onStartGroup: (List<String>, String?) -> Unit,
 ) {
     val allConvos by app.repository.allNonHiddenConversations().collectAsState(initial = emptyList())
     val convos = remember(allConvos, query) {
@@ -351,9 +363,39 @@ private fun SignalPicker(
             .filter { query.isBlank() || it.second.contains(query.trim(), true) }
             .sortedBy { it.second }
     }
+    var groupMode by remember { mutableStateOf(false) }
+    var groupName by remember { mutableStateOf("") }
+    val selected = remember { mutableStateListOf<SignalGroupCandidate>() }
+    fun toggle(candidate: SignalGroupCandidate) {
+        val idx = selected.indexOfFirst { it.id.equals(candidate.id, ignoreCase = true) }
+        if (idx >= 0) selected.removeAt(idx) else selected.add(candidate)
+    }
+
     LazyColumn(Modifier.fillMaxSize()) {
+        item("groupControls") {
+            GroupPickerControls(
+                groupMode = groupMode,
+                selectedLabels = selected.map { it.label },
+                groupName = groupName,
+                busy = busy,
+                onToggleGroupMode = {
+                    groupMode = !groupMode
+                    if (!groupMode) {
+                        selected.clear()
+                        groupName = ""
+                    }
+                },
+                onGroupNameChange = { groupName = it },
+                onStart = { onStartGroup(selected.map { it.id }, groupName.trim().ifBlank { null }) },
+            )
+            HairlineDivider()
+        }
         items(convos, key = { "c${it.id}" }) { c ->
-            ContactRow(c.displayTitle, null, !busy) { onOpenThread(c.id) }
+            val picked = groupMode && selected.any { it.id.equals(c.externalId, ignoreCase = true) }
+            ContactRow(c.displayTitle, null, !busy, checked = if (groupMode) picked else null) {
+                if (groupMode) toggle(SignalGroupCandidate(c.externalId, c.displayTitle))
+                else onOpenThread(c.id)
+            }
             HairlineDivider()
         }
         if (members.isNotEmpty()) item("hdr") {
@@ -365,11 +407,23 @@ private fun SignalPicker(
             )
         }
         items(members, key = { "m${it.first}" }) { (aci, name) ->
-            ContactRow(name, "In your groups", !busy) { onStartAci(aci, name) }
+            val picked = groupMode && selected.any { it.id.equals(aci, ignoreCase = true) }
+            ContactRow(name, "In your groups", !busy, checked = if (groupMode) picked else null) {
+                if (groupMode) toggle(SignalGroupCandidate(aci, name))
+                else onStartAci(aci, name)
+            }
             HairlineDivider()
         }
         if (query.isNotBlank()) item("new") {
-            ContactRow("New Signal chat: ${query.trim()}", null, !busy) { onStartNew(query) }
+            val trimmed = query.trim()
+            if (groupMode) {
+                val picked = selected.any { it.id.equals(trimmed, ignoreCase = true) }
+                ContactRow("Add $trimmed", null, !busy, checked = picked) {
+                    toggle(SignalGroupCandidate(trimmed, trimmed))
+                }
+            } else {
+                ContactRow("New Signal chat: $trimmed", null, !busy) { onStartNew(query) }
+            }
         }
     }
 }
@@ -380,6 +434,7 @@ private fun InstagramPicker(
     query: String,
     busy: Boolean,
     onPick: (InstagramApi.IgUser) -> Unit,
+    onStartGroup: (List<InstagramApi.IgUser>, String?) -> Unit,
 ) {
     val results by produceState(emptyList<InstagramApi.IgUser>(), query) {
         if (query.isBlank()) {
@@ -388,10 +443,119 @@ private fun InstagramPicker(
         delay(350)
         value = app.instagramTransport.searchUsers(query.trim())
     }
+    var groupMode by remember { mutableStateOf(false) }
+    var groupName by remember { mutableStateOf("") }
+    val selected = remember { mutableStateListOf<InstagramApi.IgUser>() }
+    fun toggle(user: InstagramApi.IgUser) {
+        val idx = selected.indexOfFirst { it.pk == user.pk }
+        if (idx >= 0) selected.removeAt(idx) else selected.add(user)
+    }
+
     LazyColumn(Modifier.fillMaxSize()) {
-        items(results, key = { it.pk }) { u ->
-            ContactRow(u.fullName.ifBlank { u.username }, "@${u.username}", !busy) { onPick(u) }
+        item("groupControls") {
+            GroupPickerControls(
+                groupMode = groupMode,
+                selectedLabels = selected.map { it.fullName.ifBlank { "@${it.username}" } },
+                groupName = groupName,
+                busy = busy,
+                onToggleGroupMode = {
+                    groupMode = !groupMode
+                    if (!groupMode) {
+                        selected.clear()
+                        groupName = ""
+                    }
+                },
+                onGroupNameChange = { groupName = it },
+                onStart = { onStartGroup(selected.toList(), groupName.trim().ifBlank { null }) },
+            )
             HairlineDivider()
+        }
+        items(results, key = { it.pk }) { u ->
+            val picked = groupMode && selected.any { it.pk == u.pk }
+            ContactRow(
+                title = u.fullName.ifBlank { u.username },
+                subtitle = "@${u.username}",
+                enabled = !busy,
+                checked = if (groupMode) picked else null,
+            ) {
+                if (groupMode) toggle(u) else onPick(u)
+            }
+            HairlineDivider()
+        }
+    }
+}
+
+@Composable
+private fun GroupPickerControls(
+    groupMode: Boolean,
+    selectedLabels: List<String>,
+    groupName: String,
+    busy: Boolean,
+    onToggleGroupMode: () -> Unit,
+    onGroupNameChange: (String) -> Unit,
+    onStart: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = onToggleGroupMode) {
+            Text(
+                if (groupMode) "Cancel" else "New group",
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        if (groupMode && selectedLabels.size >= 2) {
+            Spacer(Modifier.weight(1f))
+            Button(onClick = onStart, enabled = !busy) {
+                Text("Start (${selectedLabels.size})")
+            }
+        }
+    }
+    if (groupMode) {
+        BasicTextField(
+            value = groupName,
+            onValueChange = onGroupNameChange,
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 14.sp,
+            ),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            decorationBox = { inner ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.secondaryContainer)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        if (groupName.isEmpty()) {
+                            Text(
+                                "Group name (optional)",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.outline,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        inner()
+                    }
+                }
+            },
+        )
+        if (selectedLabels.isNotEmpty()) {
+            Text(
+                selectedLabels.joinToString(", "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+            )
         }
     }
 }

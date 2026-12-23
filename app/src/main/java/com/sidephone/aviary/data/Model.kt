@@ -480,6 +480,16 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE transportId = :transportId AND externalId = :externalId")
     suspend fun deleteByExternal(transportId: String, externalId: String)
 
+    @Query(
+        "DELETE FROM messages WHERE transportId = :transportId " +
+            "AND (externalId = :baseExternalId OR externalId LIKE :escapedBase || '#%' ESCAPE '\\')"
+    )
+    suspend fun deleteByExternalWithAttachments(
+        transportId: String,
+        baseExternalId: String,
+        escapedBase: String,
+    )
+
     @Query("DELETE FROM messages WHERE transportId = :transportId")
     suspend fun deleteTransport(transportId: String)
 }

@@ -145,6 +145,12 @@ class UnifiedRepository internal constructor(
     suspend fun deleteMessageByExternal(transportId: String, externalId: String) =
         messagesDao.deleteByExternal(transportId, externalId)
 
+    /** Delete a message and any multi-attachment sibling rows (`<base>#1`, `<base>#2`, …). */
+    suspend fun deleteMessageWithAttachmentsByExternal(transportId: String, externalId: String) {
+        val base = externalId.substringBefore("#")
+        messagesDao.deleteByExternalWithAttachments(transportId, base, escapeLikeQuery(base))
+    }
+
     /**
      * Fold [sourceId] into [targetId]: move its messages over, carry across the later
      * activity/preview/unread and any blocked/archived/pinned flags, and delete the source row.

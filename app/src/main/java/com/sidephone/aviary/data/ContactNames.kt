@@ -33,4 +33,9 @@ class ContactNames(context: Context) {
         cache[id] = name
         prefs.edit().putString(id, name).apply()
     }
+
+    fun reload() {
+        cache.clear()
+        prefs.all.forEach { (k, v) -> if (v is String) cache[k] = v }
+    }
 }

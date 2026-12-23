@@ -54,6 +54,18 @@ class SignalAccount(context: Context) {
         get() = prefs.getInt(PNI_REG_ID, -1)
         set(v) = prefs.edit().putInt(PNI_REG_ID, v).apply()
 
+    /** 32-byte account profile key (from ProvisionMessage field 6, sync messages, or existing groups). */
+    var profileKey: ByteArray?
+        get() = prefs.getString(PROFILE_KEY, null)
+            ?.let { runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull() }
+            ?.takeIf { it.size == 32 }
+        set(v) {
+            prefs.edit().apply {
+                if (v == null || v.size != 32) remove(PROFILE_KEY)
+                else putString(PROFILE_KEY, Base64.encodeToString(v, Base64.NO_WRAP))
+            }.apply()
+        }
+
     val isRegistered: Boolean get() = aci != null && deviceId > 0 && password != null
 
     fun storeIdentity(kind: String, keyPair: IdentityKeyPair) {
@@ -85,6 +97,7 @@ class SignalAccount(context: Context) {
         private const val PASSWORD = "password"
         private const val ACI_REG_ID = "aci_reg_id"
         private const val PNI_REG_ID = "pni_reg_id"
+        private const val PROFILE_KEY = "profile_key"
 
         fun generatePassword(): String {
             val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }

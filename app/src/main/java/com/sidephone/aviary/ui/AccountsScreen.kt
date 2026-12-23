@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sidephone.aviary.RelayApp
+import com.sidephone.aviary.data.AccountBackup
 import com.sidephone.aviary.data.BackupSnapshot
 import com.sidephone.aviary.data.LocalBackup
 import com.sidephone.aviary.transport.BatteryOptimization
@@ -214,7 +215,7 @@ fun AccountsScreen(
                 )
                 Spacer(Modifier.size(2.dp))
                 Text(
-                    "Saves messages with a passphrase you type. Passphrases are never stored.",
+                    "Saves messages, media, and linked accounts with a passphrase you type. Passphrases are never stored.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline,
                 )
@@ -264,6 +265,7 @@ fun AccountsScreen(
                     val result = runCatching {
                         withContext(Dispatchers.IO) {
                             val snapshot = app.repository.exportBackupSnapshot()
+                                .copy(accounts = AccountBackup.exportAccounts(context))
                             val encrypted = LocalBackup.encrypt(snapshot, chars)
                             context.contentResolver.openOutputStream(dialog.uri)?.use { out ->
                                 out.write(encrypted)
@@ -310,44 +312,77 @@ fun AccountsScreen(
                 }
             },
         )
-        is BackupDialogState.ConfirmRestore -> AlertDialog(
-            onDismissRequest = { backupDialog = BackupDialogState.Idle },
-            containerColor = MaterialTheme.colorScheme.surface,
-            title = { Text("Replace messages?", fontWeight = FontWeight.SemiBold) },
-            text = { Text("This replaces the messages on this phone with the backup.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    val snapshot = dialog.snapshot
-                    backupDialog = BackupDialogState.Idle
-                    scope.launch {
-                        backupBusy = true
-                        val result = runCatching {
-                            withContext(Dispatchers.IO) {
-                                app.repository.restoreBackupSnapshot(snapshot, app.mediaStore)
-                                snapshot.conversations.size to snapshot.messages.size
+        is BackupDialogState.ConfirmRestore -> {
+            val snapshot = dialog.snapshot
+            val linkedNow = buildList {
+                if (snapshot.accounts.hasSignal && app.signalTransport.isRegistered()) add("Signal")
+                if (snapshot.accounts.hasImessage && app.imessageTransport.isRegistered()) add("iMessage")
+                if (snapshot.accounts.hasInstagram && app.instagramTransport.isLoggedIn()) add("Instagram")
+            }
+            val titleText = if (snapshot.accounts.hasAny) "Replace messages and accounts?" else "Replace messages?"
+            val bodyText = when {
+                linkedNow.isNotEmpty() ->
+                    "This replaces the messages on this phone and overwrites your linked ${linkedNow.joinToString(", ")} account(s) with the backup."
+                snapshot.accounts.hasAny ->
+                    "This replaces the messages on this phone and restores linked accounts from the backup."
+                else ->
+                    "This replaces the messages on this phone with the backup."
+            }
+            AlertDialog(
+                onDismissRequest = { backupDialog = BackupDialogState.Idle },
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = { Text(titleText, fontWeight = FontWeight.SemiBold) },
+                text = { Text(bodyText) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        backupDialog = BackupDialogState.Idle
+                        scope.launch {
+                            backupBusy = true
+                            val result = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    if (snapshot.accounts.hasSignal) app.signalTransport.resetStoresForRestore()
+                                    if (snapshot.accounts.hasInstagram) app.instagramTransport.stopForRestore()
+                                    app.repository.restoreBackupSnapshot(snapshot, app.mediaStore)
+                                    var needsRestartForImessage = false
+                                    if (snapshot.accounts.hasAny) {
+                                        AccountBackup.restoreAccounts(context, snapshot.accounts)
+                                        if (snapshot.accounts.contactNames.isNotEmpty()) app.contactNames.reload()
+                                        if (snapshot.accounts.hasSignal) app.signalTransport.start()
+                                        if (snapshot.accounts.hasInstagram) app.instagramTransport.start()
+                                        if (snapshot.accounts.hasImessage) {
+                                            if (app.imessageTransport.isNativeInitialized()) {
+                                                needsRestartForImessage = true
+                                            } else {
+                                                app.imessageTransport.start()
+                                            }
+                                        }
+                                    }
+                                    Triple(snapshot.conversations.size, snapshot.messages.size, needsRestartForImessage)
+                                }
+                            }
+                            backupBusy = false
+                            result.onSuccess { (c, m, restartImessage) ->
+                                val suffix = if (restartImessage) " Restart Relay to reload iMessage." else ""
+                                snackbar.showSnackbar("Restored $c conversations, $m messages.$suffix")
+                            }.onFailure { e ->
+                                snackbar.showSnackbar(e.message ?: "Restore failed")
                             }
                         }
-                        backupBusy = false
-                        result.onSuccess { (c, m) ->
-                            snackbar.showSnackbar("Restored $c conversations, $m messages")
-                        }.onFailure { e ->
-                            snackbar.showSnackbar(e.message ?: "Restore failed")
-                        }
+                    }) {
+                        Text(
+                            "Replace",
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
-                }) {
-                    Text(
-                        "Replace",
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { backupDialog = BackupDialogState.Idle }) {
-                    Text("Cancel")
-                }
-            },
-        )
+                },
+                dismissButton = {
+                    TextButton(onClick = { backupDialog = BackupDialogState.Idle }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
     }
 }
 

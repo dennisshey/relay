@@ -151,6 +151,10 @@ class IMessageTransport(
     /** The saved Mac hardware config, if one was already entered (so the UI can reuse it). */
     fun savedMacConfig(): String = prefs.getString(KEY_CONFIG, "").orEmpty()
 
+    fun isRegistered(): Boolean = prefs.getBoolean(KEY_REGISTERED, false)
+
+    fun isNativeInitialized(): Boolean = initialized
+
     /**
      * Nuke the native iMessage state — the push keypair, keystore keys, IDS registration and cached
      * identity — for a clean re-setup. Needed when the saved state is a legacy/partial format or the

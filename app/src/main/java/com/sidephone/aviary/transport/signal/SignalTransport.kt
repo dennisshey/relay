@@ -79,12 +79,19 @@ class SignalTransport(
     private var socket: WebSocket? = null
     private var receiver: SignalReceiver? = null
 
-    /** libsignal state, shared by the receive and send paths. Built once linked. */
-    private val store: AviaryProtocolStore by lazy {
-        AviaryProtocolStore(context, account.identity(SignalAccount.KIND_ACI)!!, account.aciRegistrationId)
+    /** libsignal state, shared by the receive and send paths. Built once linked, reset on restore. */
+    @Volatile private var aciStoreCache: AviaryProtocolStore? = null
+
+    private fun aciStore(): AviaryProtocolStore {
+        aciStoreCache?.let { return it }
+        return synchronized(this) {
+            aciStoreCache ?: AviaryProtocolStore(
+                context, account.identity(SignalAccount.KIND_ACI)!!, account.aciRegistrationId,
+            ).also { aciStoreCache = it }
+        }
     }
 
-    /** Phone-number identity sessions. Separate prekey namespace from [store]. */
+    /** Phone-number identity sessions. Separate prekey namespace from [aciStore]. */
     @Volatile private var pniStoreCache: AviaryProtocolStore? = null
 
     private fun pniStore(): AviaryProtocolStore? {
@@ -96,9 +103,16 @@ class SignalTransport(
             .also { pniStoreCache = it }
     }
 
+    @Synchronized
+    fun resetStoresForRestore() {
+        stopReceiving()
+        aciStoreCache = null
+        pniStoreCache = null
+    }
+
     private val noChallenge = MutableStateFlow<String?>(null)
     internal val verificationChallenge: StateFlow<String?>
-        get() = if (account.isRegistered) store.challenge.state else noChallenge
+        get() = if (account.isRegistered) aciStore().challenge.state else noChallenge
     override val sendingPaused: Boolean get() = verificationChallenge.value != null
     private val verificationLock = kotlinx.coroutines.sync.Mutex()
 
@@ -122,7 +136,7 @@ class SignalTransport(
                         }
                     }
                 }
-                store.challenge.accepted(challenge)
+                aciStore().challenge.accepted(challenge)
                 Log.i("SignalDelivery", "stage=verification-accepted")
                 Result.success(Unit)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -143,7 +157,7 @@ class SignalTransport(
     fun startReceiving() {
         if (!account.isRegistered || receiver != null) return
         receiver = SignalReceiver(
-            context, account, repo, scope, contactNames, avatarStore, mediaStore, store, pniStore(),
+            context, account, repo, scope, contactNames, avatarStore, mediaStore, aciStore(), pniStore(),
         ) { connected ->
             _status.value = if (connected) {
                 TransportStatus.Ready
@@ -165,7 +179,7 @@ class SignalTransport(
     /** Banner copy for a thread whose safety number changed. Null when this thread is unaffected. */
     fun safetyNumberWarning(externalId: String): String? {
         if (!account.isRegistered) return null
-        return if (store.hasSafetyWarning(externalId)) "Safety number changed" else null
+        return if (aciStore().hasSafetyWarning(externalId)) "Safety number changed" else null
     }
 
     override suspend fun sendText(
@@ -244,7 +258,7 @@ class SignalTransport(
             expectedConversation = conversation,
         )
         return withContext(Dispatchers.IO) {
-            val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))
+            val sender = SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
             val sent: Result<Unit> = if (conversation.externalId.startsWith("group:")) {
                 val masterKey = Base64.decode(
                     conversation.externalId.removePrefix("group:"), Base64.NO_WRAP
@@ -260,7 +274,7 @@ class SignalTransport(
                 sender.sendDirect(conversation.externalId, wireBody, ts, quote, mentions)
             }
             finishGroupSend(conversation, externalId, ts, sent) {
-                val again = SignalSender(store, account, SignalTrust.okHttpClient(context))
+                val again = SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
                 if (conversation.externalId.startsWith("group:")) {
                     val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
                     val group = SignalGroups(SignalTrust.okHttpClient(context))
@@ -274,6 +288,7 @@ class SignalTransport(
     }
 
     override val supportsEditing: Boolean get() = true
+    override val supportsUnsend: Boolean get() = true
 
     /**
      * Replace the body of a message we already sent. Signal keeps the original's timestamp as the
@@ -291,7 +306,7 @@ class SignalTransport(
         if (body.isEmpty()) return Result.failure(IllegalStateException("an edit can't be empty"))
         val ts = System.currentTimeMillis()
         return withContext(Dispatchers.IO) {
-            val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))
+            val sender = SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
             val r = if (conversation.externalId.startsWith("group:")) {
                 val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
                 val group = SignalGroups(SignalTrust.okHttpClient(context))
@@ -306,6 +321,33 @@ class SignalTransport(
         }
     }
 
+    /** Retract a previously sent Signal message for everyone (DataMessage.delete / RemoteDelete). */
+    override suspend fun unsendMessage(
+        conversation: ConversationEntity, message: MessageEntity,
+    ): Result<Unit> {
+        if (!account.isRegistered) return Result.failure(IllegalStateException("Link Signal first"))
+        if (!message.outgoing) return Result.failure(IllegalStateException("Can only unsend your own messages"))
+        val externalId = message.externalId
+            ?: return Result.failure(IllegalStateException("Message not sent yet"))
+        val ts = System.currentTimeMillis()
+        return withContext(Dispatchers.IO) {
+            val sender = SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
+            val r = if (conversation.externalId.startsWith("group:")) {
+                val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
+                val group = SignalGroups(SignalTrust.okHttpClient(context))
+                    .fetch(account.authToken(), account.aci!!, account.pni!!, masterKey)
+                if (group.memberAcis.isEmpty()) Result.failure(IllegalStateException("Couldn't load group members"))
+                else sender.sendDeleteGroup(masterKey, group, message.timestamp, ts)
+            } else {
+                sender.sendDeleteDirect(conversation.externalId, message.timestamp, ts)
+            }
+            if (r.isSuccess) {
+                repo.deleteMessageWithAttachmentsByExternal(ID, externalId)
+            }
+            r
+        }
+    }
+
     override suspend fun sendReaction(
         conversation: ConversationEntity, message: MessageEntity, emoji: String, add: Boolean,
     ): Result<Unit> {
@@ -316,7 +358,7 @@ class SignalTransport(
             ?: return Result.failure(IllegalStateException("no target author"))
         val ts = System.currentTimeMillis()
         return withContext(Dispatchers.IO) {
-            val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))
+            val sender = SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
             val r = if (conversation.externalId.startsWith("group:")) {
                 val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
                 val group = SignalGroups(SignalTrust.okHttpClient(context))
@@ -334,7 +376,7 @@ class SignalTransport(
         if (!account.isRegistered || conversation.externalId.startsWith("group:")) return
         withContext(Dispatchers.IO) {
             runCatching {
-                SignalSender(store, account, SignalTrust.okHttpClient(context))
+                SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
                     .sendTyping(conversation.externalId, isTyping, System.currentTimeMillis())
             }
         }
@@ -347,7 +389,7 @@ class SignalTransport(
             val extId = repo.latestIncomingExternalId(conversation.id) ?: return@withContext
             val targetTs = extId.substringAfter(":").substringBefore("#").toLongOrNull() ?: return@withContext
             runCatching {
-                SignalSender(store, account, SignalTrust.okHttpClient(context))
+                SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
                     .sendReadReceipt(conversation.externalId, listOf(targetTs), System.currentTimeMillis())
             }
         }
@@ -389,7 +431,7 @@ class SignalTransport(
             expectedConversation = conversation,
         )
         return withContext(Dispatchers.IO) {
-            val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))
+            val sender = SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
             val sent = if (conversation.externalId.startsWith("group:")) {
                 val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
                 val group = SignalGroups(SignalTrust.okHttpClient(context))
@@ -405,7 +447,7 @@ class SignalTransport(
                     val masterKey = Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP)
                     val group = SignalGroups(SignalTrust.okHttpClient(context))
                         .fetch(account.authToken(), account.aci!!, account.pni!!, masterKey)
-                    SignalSender(store, account, SignalTrust.okHttpClient(context))
+                    SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
                         .sendMediaGroup(masterKey, group, localFile, contentType, fileName, caption, ts)
                 }
             }
@@ -447,6 +489,116 @@ class SignalTransport(
         Result.success(convo.id)
     }
 
+    /**
+     * Create a new Signal GroupV2 with [memberInputs] (each an ACI UUID, phone number, or @username)
+     * and optional [groupName]. Uses our account profile key (captured from ProvisionMessage field 6,
+     * sync messages, or recovered on-demand from any existing group we belong to).
+     */
+    suspend fun startGroup(memberInputs: List<String>, groupName: String? = null): Result<Long> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                check(account.isRegistered) { "Link Signal first" }
+                val myAci = account.aci ?: error("Missing Signal account ACI")
+                val myPni = account.pni ?: error("Missing Signal account PNI")
+                val http = SignalTrust.okHttpClient(context)
+                val groups = SignalGroups(http)
+
+                // Recover our own profile key from an existing Signal group if this device linked
+                // before ProvisionMessage field 6 was persisted.
+                val selfProfileKey = ensureSelfProfileKey(groups, myAci, myPni)
+                    ?: error("Signal profile key missing — send a message from your primary phone or re-link Signal")
+
+                val cds = SignalContactDiscovery(account, http)
+                val resolvedAcis = LinkedHashSet<String>()
+                val displayNames = ArrayList<String>()
+                for (raw in memberInputs) {
+                    val trimmed = raw.trim()
+                    if (trimmed.isEmpty()) continue
+                    val aci = when {
+                        UUID_RE.matches(trimmed) -> trimmed
+                        trimmed.any { it.isLetter() } -> cds.aciForUsername(trimmed)
+                            ?: error("No Signal user “$trimmed”")
+                        else -> {
+                            val e164 = normalizeE164(trimmed) ?: error("Invalid phone number: $trimmed")
+                            cds.aciFor(e164) ?: error("$trimmed isn't on Signal")
+                        }
+                    }
+                    if (!aci.equals(myAci, ignoreCase = true) && resolvedAcis.add(aci)) {
+                        displayNames += contactNames.get(aci) ?: trimmed.removePrefix("@")
+                    }
+                }
+                require(resolvedAcis.size >= 2) { "A group needs at least two people" }
+
+                val knownKeys = HashMap<String, ByteArray>()
+                val protocolStore = aciStore()
+                for (aci in resolvedAcis) {
+                    protocolStore.profileKey(aci)?.let { knownKeys[aci] = it }
+                }
+
+                val cleanName = groupName?.trim()?.takeIf { it.isNotEmpty() }
+                val title = cleanName ?: when {
+                    displayNames.size <= 3 -> displayNames.joinToString(", ")
+                    else -> displayNames.take(2).joinToString(", ") + " +${displayNames.size - 2}"
+                }
+
+                val created = groups.create(
+                    authToken = account.authToken(),
+                    aci = myAci,
+                    pni = myPni,
+                    selfProfileKey = selfProfileKey,
+                    title = title,
+                    memberAcis = resolvedAcis.toList(),
+                    knownProfileKeys = knownKeys,
+                )
+
+                val externalId = "group:" + Base64.encodeToString(created.masterKey, Base64.NO_WRAP)
+                val convo = repo.upsertConversation(
+                    transportId = ID,
+                    externalId = externalId,
+                    address = "group",
+                    title = title,
+                    category = InboxCategory.PRIMARY,
+                )
+                if (cleanName != null) repo.setGroupName(convo.id, cleanName)
+
+                // Best-effort announce the new group to members and our primary device so it appears right away.
+                val info = SignalGroups.Info(
+                    title = created.title,
+                    avatar = null,
+                    memberAcis = created.memberAcis,
+                    revision = created.revision,
+                )
+                runCatching {
+                    SignalSender(protocolStore, account, http)
+                        .sendGroupCreateNotice(created.masterKey, info, System.currentTimeMillis())
+                }.onFailure { Log.w(TAG, "group create notice failed: ${it.message}") }
+
+                convo.id
+            }
+        }
+
+    private suspend fun ensureSelfProfileKey(groups: SignalGroups, myAci: String, myPni: String): ByteArray? {
+        account.profileKey?.let { return it }
+        val protocolStore = aciStore()
+        for (convo in repo.conversationsForTransport(ID)) {
+            if (!convo.externalId.startsWith("group:")) continue
+            val masterKey = runCatching {
+                Base64.decode(convo.externalId.removePrefix("group:"), Base64.NO_WRAP)
+            }.getOrNull() ?: continue
+            val info = groups.fetch(account.authToken(), myAci, myPni, masterKey)
+            var foundSelf: ByteArray? = null
+            for ((memberAci, key) in info.memberProfileKeys) {
+                if (memberAci.equals(myAci, ignoreCase = true)) foundSelf = key
+                else protocolStore.saveProfileKey(memberAci, key)
+            }
+            if (foundSelf != null) {
+                account.profileKey = foundSelf
+                return foundSelf
+            }
+        }
+        return null
+    }
+
     /** Best-effort E.164: keep a leading +, else assume US (+1) for a 10-digit number. */
     private fun normalizeE164(raw: String): String? {
         val trimmed = raw.trim()
@@ -471,7 +623,7 @@ class SignalTransport(
         val ts = externalId.substringAfter("out:").substringBefore("#").toLongOrNull() ?: message.timestamp
         repo.setMessageStatus(message.id, MessageStatus.PENDING)
         return withContext(Dispatchers.IO) {
-            val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))
+            val sender = SignalSender(aciStore(), account, SignalTrust.okHttpClient(context))
             val isGroup = conversation.externalId.startsWith("group:")
             val masterKey = if (isGroup)
                 Base64.decode(conversation.externalId.removePrefix("group:"), Base64.NO_WRAP) else null
@@ -640,6 +792,7 @@ class SignalTransport(
         val aciPrivate = MiniProto.bytesField(pm, 2) ?: error("missing ACI identity private key")
         val number = MiniProto.stringField(pm, 3) ?: error("missing number")
         val provisioningCode = MiniProto.stringField(pm, 4) ?: error("missing provisioning code")
+        val profileKey = MiniProto.bytesField(pm, 6)?.takeIf { it.size == 32 }
         val aciUuid = MiniProto.stringField(pm, 8)
         val pniUuid = MiniProto.stringField(pm, 10)
         val pniPublic = MiniProto.bytesField(pm, 11)
@@ -653,6 +806,7 @@ class SignalTransport(
                 register(
                     number = number,
                     provisioningCode = provisioningCode,
+                    profileKey = profileKey,
                     aciUuid = aciUuid,
                     pniUuid = pniUuid,
                     aciPublic = aciPublic,
@@ -676,6 +830,7 @@ class SignalTransport(
     private suspend fun register(
         number: String,
         provisioningCode: String,
+        profileKey: ByteArray?,
         aciUuid: String?,
         pniUuid: String?,
         aciPublic: ByteArray,
@@ -685,6 +840,7 @@ class SignalTransport(
     ) = withContext(Dispatchers.IO) {
         // Re-link starts clean: drop the old receive socket and any stale key state.
         stopReceiving()
+        aciStoreCache = null
         pniStoreCache = null
         val aciIdentity = IdentityKeys.identityFrom(aciPublic, aciPrivate)
         // PNI identity is required by the modern link flow; fall back to ACI's shape
@@ -716,6 +872,7 @@ class SignalTransport(
             this.deviceId = result.deviceId
             this.aciRegistrationId = aciKeys.registrationId
             this.pniRegistrationId = pniKeys.registrationId
+            this.profileKey = profileKey
             storeIdentity(SignalAccount.KIND_ACI, aciIdentity)
             storeIdentity(SignalAccount.KIND_PNI, pniIdentity)
         }
@@ -723,10 +880,11 @@ class SignalTransport(
         // Persist both identities' prekeys (private halves included). A device linked
         // before the PNI store existed uploaded PNI keys it can never decrypt; new links
         // keep them, and the receive loop marks that upload as already done.
-        AviaryProtocolStore(context, aciIdentity, aciKeys.registrationId).apply {
+        val aciPersisted = AviaryProtocolStore(context, aciIdentity, aciKeys.registrationId).apply {
             clear() // drop any prior link's stale sessions/keys
             commitIdentityMaterial(aciKeys)
         }
+        aciStoreCache = aciPersisted
         val pniPersisted = AviaryProtocolStore(
             context, pniIdentity, pniKeys.registrationId, keyPrefix = "pni.",
         )
@@ -761,5 +919,7 @@ class SignalTransport(
         private const val TAG = "SignalProvision"
         private const val PROVISIONING_WS = "wss://chat.signal.org"
         private const val USER_AGENT = "Relay/0.1 (Android; linked-device)"
+        private val UUID_RE =
+            Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
     }
 }

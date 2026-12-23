@@ -82,6 +82,8 @@ class MediaStore internal constructor(private val dir: File) {
         val mime = contentType?.substringBefore(';')?.trim()?.lowercase() ?: return "bin"
         return when {
             mime == "text/vcard" || mime == "text/x-vcard" -> "vcf"
+            mime == "application/pdf" -> "pdf"
+            mime == "text/plain" -> "txt"
             mime.startsWith("image/") -> mime.substringAfter('/').substringBefore('+')
             mime.startsWith("video/") -> mime.substringAfter('/').substringBefore('+')
             mime.startsWith("audio/") -> mime.substringAfter('/').substringBefore('+')

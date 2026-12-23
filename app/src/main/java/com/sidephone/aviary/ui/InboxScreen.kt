@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -532,8 +533,9 @@ private fun ConversationRow(
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val badgeText = formatUnreadBadge(convo.unreadCount)
             Box(Modifier.width(if (compact) 13.dp else 18.dp), contentAlignment = Alignment.Center) {
-                if (convo.unreadCount > 0) {
+                if (convo.unreadCount == 1) {
                     Box(
                         Modifier.size(if (compact) 6.dp else 8.dp)
                             .background(MaterialTheme.colorScheme.primary, CircleShape)
@@ -596,36 +598,67 @@ private fun ConversationRow(
                     )
                 }
                 val hasDraft = matchedSnippet == null && convo.draft.isNotBlank()
-                if (hasDraft) {
-                    val draftBody = convo.draft.trim().replace('\n', ' ')
-                    Text(
-                        buildAnnotatedString {
-                            withStyle(
-                                SpanStyle(
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Medium,
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (hasDraft) {
+                        val draftBody = convo.draft.trim().replace('\n', ' ')
+                        Text(
+                            buildAnnotatedString {
+                                withStyle(
+                                    SpanStyle(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                ) {
+                                    append("Draft:")
+                                }
+                                append(" ")
+                                append(draftBody)
+                            },
+                            fontSize = previewFontSize,
+                            lineHeight = previewLineHeight,
+                            color = MaterialTheme.colorScheme.outline,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Text(
+                            (matchedSnippet ?: convo.lastPreview).replace('\n', ' '),
+                            fontSize = previewFontSize,
+                            lineHeight = previewLineHeight,
+                            color = previewColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (badgeText != null) {
+                        Spacer(Modifier.width(if (compact) 5.dp else 6.dp))
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(
+                                    minWidth = if (compact) 15.dp else 19.dp,
+                                    minHeight = if (compact) 15.dp else 19.dp,
                                 )
-                            ) {
-                                append("Draft:")
-                            }
-                            append(" ")
-                            append(draftBody)
-                        },
-                        fontSize = previewFontSize,
-                        lineHeight = previewLineHeight,
-                        color = MaterialTheme.colorScheme.outline,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Text(
-                        (matchedSnippet ?: convo.lastPreview).replace('\n', ' '),
-                        fontSize = previewFontSize,
-                        lineHeight = previewLineHeight,
-                        color = previewColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.primary)
+                                .padding(horizontal = if (compact) 4.dp else 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                badgeText,
+                                fontSize = if (compact) 9.sp else 11.sp,
+                                lineHeight = if (compact) 11.sp else 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -666,6 +699,13 @@ private fun ConversationRow(
             )
         }
     }
+}
+
+/** Unread badge text for an inbox row: null for 0 or 1 (dot handles 1), "2".."99", or "99+". */
+internal fun formatUnreadBadge(count: Int): String? = when {
+    count <= 1 -> null
+    count > 99 -> "99+"
+    else -> count.toString()
 }
 
 private val timeFormat by lazy(LazyThreadSafetyMode.NONE) { DateFormat.getTimeInstance(DateFormat.SHORT) }

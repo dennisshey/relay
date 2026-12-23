@@ -30,27 +30,65 @@ data class BackupAttachment(
     override fun hashCode(): Int = 31 * path.hashCode() + bytes.contentHashCode()
 }
 
+data class BackupFile(
+    val name: String,
+    val bytes: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is BackupFile && name == other.name && bytes.contentEquals(other.bytes)
+
+    override fun hashCode(): Int = 31 * name.hashCode() + bytes.contentHashCode()
+}
+
+data class BackupAccounts(
+    val signalAccount: Map<String, Any> = emptyMap(),
+    val signalStore: Map<String, Any> = emptyMap(),
+    val contactNames: Map<String, String> = emptyMap(),
+    val instagramAccount: Map<String, String> = emptyMap(),
+    val instagramDevice: Map<String, String> = emptyMap(),
+    val imessagePrefs: Map<String, Any> = emptyMap(),
+    val imessageFiles: List<BackupFile> = emptyList(),
+    val imessageAdiFiles: List<BackupFile> = emptyList(),
+) {
+    val hasAny: Boolean
+        get() = signalAccount.isNotEmpty() || signalStore.isNotEmpty() || contactNames.isNotEmpty() ||
+            instagramAccount.isNotEmpty() || instagramDevice.isNotEmpty() ||
+            imessagePrefs.isNotEmpty() || imessageFiles.isNotEmpty() || imessageAdiFiles.isNotEmpty()
+
+    val hasSignal: Boolean get() = signalAccount.isNotEmpty()
+    val hasInstagram: Boolean get() = instagramAccount.isNotEmpty()
+    val hasImessage: Boolean get() = imessagePrefs.isNotEmpty() || imessageFiles.isNotEmpty()
+}
+
 data class BackupSnapshot(
     val conversations: List<ConversationEntity>,
     val messages: List<MessageEntity>,
     val linkPreviews: List<LinkPreviewEntity>,
     val attachments: List<BackupAttachment> = emptyList(),
+    val accounts: BackupAccounts = BackupAccounts(),
 )
 
 /**
- * Passphrase-protected encrypted backup of the local Room store and attachment files.
+ * Passphrase-protected encrypted backup of the local Room store, attachment files, and linked
+ * account keys/credentials.
  *
  * Wire format:
  *   [4B magic "RLBK"][1B version][16B salt][12B iv][4B iterations BE][AES-256-GCM(payload)]
  * Version 1 payload: gzip(json).
  * Version 2 payload: [4B jsonGzipLen][gzip(json)][4B attachmentCount]([4B pathLen][pathUtf8][4B bytesLen][bytes])*.
+ * Version 3 payload: Version 2 payload followed by
+ *   [4B accountsJsonGzipLen][gzip(accountsJson)]
+ *   [4B imessageFileCount]([4B nameLen][nameUtf8][4B bytesLen][bytes])*
+ *   [4B adiFileCount]([4B nameLen][nameUtf8][4B bytesLen][bytes])*.
  * The 37-byte header is authenticated as GCM AAD. Neither the passphrase nor the derived key is
- * ever written outside memory, and the derived key bytes are wiped in finally.
+ * ever written outside memory, and the derived key bytes are wiped in finally. Account keys never
+ * leave memory unencrypted and are never logged.
  */
 object LocalBackup {
     private val MAGIC = byteArrayOf('R'.code.toByte(), 'L'.code.toByte(), 'B'.code.toByte(), 'K'.code.toByte())
     private const val VERSION_1: Byte = 1
     private const val VERSION_2: Byte = 2
+    private const val VERSION_3: Byte = 3
     private const val SALT_LEN = 16
     private const val IV_LEN = 12
     private const val HEADER_LEN = 4 + 1 + SALT_LEN + IV_LEN + 4
@@ -110,7 +148,7 @@ object LocalBackup {
         val iv = ByteArray(IV_LEN).also { rng.nextBytes(it) }
         val header = ByteBuffer.allocate(HEADER_LEN)
             .put(MAGIC)
-            .put(VERSION_2)
+            .put(VERSION_3)
             .put(salt)
             .put(iv)
             .putInt(iterations)
@@ -118,11 +156,12 @@ object LocalBackup {
 
         val keyBytes = deriveKey(passphrase, salt, iterations)
         try {
-            val plain = encodePayloadV2(snapshot)
+            val plain = encodePayloadV3(snapshot)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(TAG_BITS, iv))
             cipher.updateAAD(header)
             val ciphertext = cipher.doFinal(plain)
+            Arrays.fill(plain, 0.toByte())
             return ByteArray(header.size + ciphertext.size).also { out ->
                 header.copyInto(out, 0)
                 ciphertext.copyInto(out, header.size)
@@ -139,7 +178,9 @@ object LocalBackup {
         val magic = ByteArray(4).also { buf.get(it) }
         require(magic.contentEquals(MAGIC)) { "Not a valid Relay backup" }
         val version = buf.get()
-        require(version == VERSION_1 || version == VERSION_2) { "Unsupported backup version $version" }
+        require(version == VERSION_1 || version == VERSION_2 || version == VERSION_3) {
+            "Unsupported backup version $version"
+        }
         val salt = ByteArray(SALT_LEN).also { buf.get(it) }
         val iv = ByteArray(IV_LEN).also { buf.get(it) }
         val iterations = buf.int
@@ -157,9 +198,49 @@ object LocalBackup {
             } catch (_: AEADBadTagException) {
                 throw IllegalArgumentException("Wrong passphrase or damaged backup")
             }
-            return when (version) {
-                VERSION_1 -> decodeJson(gunzip(plain).toString(Charsets.UTF_8))
-                else -> decodePayloadV2(plain)
+            return try {
+                when (version) {
+                    VERSION_1 -> decodeJson(gunzip(plain).toString(Charsets.UTF_8))
+                    VERSION_2 -> decodePayloadV2(plain)
+                    else -> decodePayloadV3(plain)
+                }
+            } finally {
+                Arrays.fill(plain, 0.toByte())
+            }
+        } finally {
+            Arrays.fill(keyBytes, 0.toByte())
+        }
+    }
+
+    /** Encode an explicit v1 or v2 blob (used to verify backward-compatible decrypt). */
+    internal fun encryptLegacy(
+        snapshot: BackupSnapshot,
+        passphrase: CharArray,
+        version: Byte,
+        iterations: Int = DEFAULT_ITERATIONS,
+    ): ByteArray {
+        require(version == VERSION_1 || version == VERSION_2)
+        val rng = SecureRandom()
+        val salt = ByteArray(SALT_LEN).also { rng.nextBytes(it) }
+        val iv = ByteArray(IV_LEN).also { rng.nextBytes(it) }
+        val header = ByteBuffer.allocate(HEADER_LEN)
+            .put(MAGIC)
+            .put(version)
+            .put(salt)
+            .put(iv)
+            .putInt(iterations)
+            .array()
+        val keyBytes = deriveKey(passphrase, salt, iterations)
+        try {
+            val plain = if (version == VERSION_1) gzip(encodeJson(snapshot).toByteArray(Charsets.UTF_8))
+            else encodePayloadV2(snapshot)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(TAG_BITS, iv))
+            cipher.updateAAD(header)
+            val ciphertext = cipher.doFinal(plain)
+            return ByteArray(header.size + ciphertext.size).also { out ->
+                header.copyInto(out, 0)
+                ciphertext.copyInto(out, header.size)
             }
         } finally {
             Arrays.fill(keyBytes, 0.toByte())
@@ -170,46 +251,202 @@ object LocalBackup {
         val jsonGzip = gzip(encodeJson(snapshot).toByteArray(Charsets.UTF_8))
         val out = ByteArrayOutputStream()
         DataOutputStream(out).use { dos ->
-            dos.writeInt(jsonGzip.size)
-            dos.write(jsonGzip)
+            writeChunk(dos, jsonGzip)
             dos.writeInt(snapshot.attachments.size)
             for (att in snapshot.attachments) {
-                val pathBytes = att.path.toByteArray(Charsets.UTF_8)
-                dos.writeInt(pathBytes.size)
-                dos.write(pathBytes)
-                dos.writeInt(att.bytes.size)
-                dos.write(att.bytes)
+                writeChunk(dos, att.path.toByteArray(Charsets.UTF_8))
+                writeChunk(dos, att.bytes)
             }
         }
         return out.toByteArray()
     }
 
-    private fun decodePayloadV2(plain: ByteArray): BackupSnapshot {
-        val dis = DataInputStream(ByteArrayInputStream(plain))
-        fun readChunk(): ByteArray {
-            val len = try {
-                dis.readInt()
-            } catch (_: EOFException) {
-                throw IllegalArgumentException("Damaged backup payload")
+    private fun encodePayloadV3(snapshot: BackupSnapshot): ByteArray {
+        val jsonGzip = gzip(encodeJson(snapshot).toByteArray(Charsets.UTF_8))
+        val accountsGzip = gzip(encodeAccountsJson(snapshot.accounts).toByteArray(Charsets.UTF_8))
+        val out = ByteArrayOutputStream()
+        DataOutputStream(out).use { dos ->
+            writeChunk(dos, jsonGzip)
+            dos.writeInt(snapshot.attachments.size)
+            for (att in snapshot.attachments) {
+                writeChunk(dos, att.path.toByteArray(Charsets.UTF_8))
+                writeChunk(dos, att.bytes)
             }
-            require(len >= 0 && len <= dis.available()) { "Damaged backup payload" }
-            return ByteArray(len).also { dis.readFully(it) }
+            writeChunk(dos, accountsGzip)
+            dos.writeInt(snapshot.accounts.imessageFiles.size)
+            for (f in snapshot.accounts.imessageFiles) {
+                writeChunk(dos, f.name.toByteArray(Charsets.UTF_8))
+                writeChunk(dos, f.bytes)
+            }
+            dos.writeInt(snapshot.accounts.imessageAdiFiles.size)
+            for (f in snapshot.accounts.imessageAdiFiles) {
+                writeChunk(dos, f.name.toByteArray(Charsets.UTF_8))
+                writeChunk(dos, f.bytes)
+            }
         }
-        val jsonGzip = readChunk()
-        val base = decodeJson(gunzip(jsonGzip).toString(Charsets.UTF_8))
+        return out.toByteArray()
+    }
+
+    private fun writeChunk(dos: DataOutputStream, bytes: ByteArray) {
+        dos.writeInt(bytes.size)
+        dos.write(bytes)
+    }
+
+    private fun readChunk(dis: DataInputStream): ByteArray {
+        val len = try {
+            dis.readInt()
+        } catch (_: EOFException) {
+            throw IllegalArgumentException("Damaged backup payload")
+        }
+        require(len >= 0 && len <= dis.available()) { "Damaged backup payload" }
+        return ByteArray(len).also { dis.readFully(it) }
+    }
+
+    private fun readCount(dis: DataInputStream): Int {
         val count = try {
             dis.readInt()
         } catch (_: EOFException) {
             throw IllegalArgumentException("Damaged backup payload")
         }
         require(count >= 0) { "Damaged backup payload" }
+        return count
+    }
+
+    private fun decodePayloadV2(plain: ByteArray): BackupSnapshot {
+        val dis = DataInputStream(ByteArrayInputStream(plain))
+        val base = decodeJson(gunzip(readChunk(dis)).toString(Charsets.UTF_8))
+        val count = readCount(dis)
         val attachments = ArrayList<BackupAttachment>(count)
         for (i in 0 until count) {
-            val path = readChunk().toString(Charsets.UTF_8)
-            val bytes = readChunk()
+            val path = readChunk(dis).toString(Charsets.UTF_8)
+            val bytes = readChunk(dis)
             attachments += BackupAttachment(path = path, bytes = bytes)
         }
         return base.copy(attachments = attachments)
+    }
+
+    private fun decodePayloadV3(plain: ByteArray): BackupSnapshot {
+        val dis = DataInputStream(ByteArrayInputStream(plain))
+        val base = decodeJson(gunzip(readChunk(dis)).toString(Charsets.UTF_8))
+        val attCount = readCount(dis)
+        val attachments = ArrayList<BackupAttachment>(attCount)
+        for (i in 0 until attCount) {
+            val path = readChunk(dis).toString(Charsets.UTF_8)
+            val bytes = readChunk(dis)
+            attachments += BackupAttachment(path = path, bytes = bytes)
+        }
+        val accountsBase = decodeAccountsJson(gunzip(readChunk(dis)).toString(Charsets.UTF_8))
+        val imsgCount = readCount(dis)
+        val imsgFiles = ArrayList<BackupFile>(imsgCount)
+        for (i in 0 until imsgCount) {
+            val name = readChunk(dis).toString(Charsets.UTF_8)
+            val bytes = readChunk(dis)
+            if (isSafeRelativeBackupPath(name, allowLib = false)) {
+                imsgFiles += BackupFile(name = name, bytes = bytes)
+            }
+        }
+        val adiCount = readCount(dis)
+        val adiFiles = ArrayList<BackupFile>(adiCount)
+        for (i in 0 until adiCount) {
+            val name = readChunk(dis).toString(Charsets.UTF_8)
+            val bytes = readChunk(dis)
+            if (isSafeRelativeBackupPath(name, allowLib = false)) {
+                adiFiles += BackupFile(name = name, bytes = bytes)
+            }
+        }
+        return base.copy(
+            attachments = attachments,
+            accounts = accountsBase.copy(
+                imessageFiles = imsgFiles,
+                imessageAdiFiles = adiFiles,
+            ),
+        )
+    }
+
+    internal fun isSafeRelativeBackupPath(name: String, allowLib: Boolean = false): Boolean {
+        if (name.isBlank() || name.startsWith("/") || name.contains("\\") || name.contains('\u0000')) return false
+        val segments = name.split("/")
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return false
+        if (!allowLib && segments.first() == "lib") return false
+        return true
+    }
+
+    private fun encodeAccountsJson(a: BackupAccounts): String = JSONObject().apply {
+        put("signalAccount", encodeTypedMap(a.signalAccount))
+        put("signalStore", encodeTypedMap(a.signalStore))
+        put("contactNames", JSONObject().apply { a.contactNames.forEach { (k, v) -> put(k, v) } })
+        put("instagramAccount", JSONObject().apply { a.instagramAccount.forEach { (k, v) -> put(k, v) } })
+        put("instagramDevice", JSONObject().apply { a.instagramDevice.forEach { (k, v) -> put(k, v) } })
+        put("imessagePrefs", encodeTypedMap(a.imessagePrefs))
+    }.toString()
+
+    private fun decodeAccountsJson(raw: String): BackupAccounts {
+        val root = JSONObject(raw)
+        return BackupAccounts(
+            signalAccount = decodeTypedMap(root.optJSONObject("signalAccount")),
+            signalStore = decodeTypedMap(root.optJSONObject("signalStore")),
+            contactNames = decodeStringMap(root.optJSONObject("contactNames")),
+            instagramAccount = decodeStringMap(root.optJSONObject("instagramAccount")),
+            instagramDevice = decodeStringMap(root.optJSONObject("instagramDevice")),
+            imessagePrefs = decodeTypedMap(root.optJSONObject("imessagePrefs")),
+        )
+    }
+
+    private fun encodeTypedMap(map: Map<String, Any>): JSONObject = JSONObject().apply {
+        for ((k, v) in map) {
+            val entry = JSONObject()
+            when (v) {
+                is String -> { entry.put("t", "s"); entry.put("v", v) }
+                is Int -> { entry.put("t", "i"); entry.put("v", v) }
+                is Long -> { entry.put("t", "l"); entry.put("v", v) }
+                is Boolean -> { entry.put("t", "b"); entry.put("v", v) }
+                is Float -> { entry.put("t", "f"); entry.put("v", v.toDouble()) }
+                is Set<*> -> {
+                    entry.put("t", "ss")
+                    val arr = JSONArray()
+                    v.filterIsInstance<String>().forEach { arr.put(it) }
+                    entry.put("v", arr)
+                }
+                else -> continue
+            }
+            put(k, entry)
+        }
+    }
+
+    private fun decodeTypedMap(obj: JSONObject?): Map<String, Any> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, Any>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val entry = obj.optJSONObject(k) ?: continue
+            when (entry.optString("t")) {
+                "s" -> out[k] = entry.getString("v")
+                "i" -> out[k] = entry.getInt("v")
+                "l" -> out[k] = entry.getLong("v")
+                "b" -> out[k] = entry.getBoolean("v")
+                "f" -> out[k] = entry.getDouble("v").toFloat()
+                "ss" -> {
+                    val arr = entry.optJSONArray("v") ?: JSONArray()
+                    val set = LinkedHashSet<String>(arr.length())
+                    for (i in 0 until arr.length()) set += arr.getString(i)
+                    out[k] = set
+                }
+            }
+        }
+        return out
+    }
+
+    private fun decodeStringMap(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.opt(k) as? String ?: continue
+            out[k] = v
+        }
+        return out
     }
 
     private fun deriveKey(passphrase: CharArray, salt: ByteArray, iterations: Int): ByteArray {

@@ -404,6 +404,27 @@ class SmsTransport(
         }
     }
 
+    /**
+     * Carrier SMS/MMS has no native reaction protocol. Send the standard iOS/Google Messages
+     * fallback phrasing (e.g. `Liked “…”`) so recipients on Apple Messages and Google Messages
+     * fold it back into a native reaction chip.
+     */
+    override suspend fun sendReaction(
+        conversation: ConversationEntity,
+        message: MessageEntity,
+        emoji: String,
+        add: Boolean,
+    ): Result<Unit> {
+        val text = formatSmsReactionText(emoji, message.body, message.mediaType, add)
+        val result = sendText(conversation, text, null)
+        if (result.isSuccess) {
+            message.externalId?.let { extId ->
+                repo.applyReaction(ID, extId, "me", if (add) emoji else null, remove = !add)
+            }
+        }
+        return result
+    }
+
     override suspend fun resend(
         conversation: ConversationEntity, message: MessageEntity,
     ): Result<Unit> = withContext(Dispatchers.IO) {
@@ -682,6 +703,7 @@ class SmsTransport(
                     timestamp = now + i, outgoing = false, status = MessageStatus.RECEIVED,
                     mediaPath = path, mediaType = part.contentType,
                 ),
+                countUnread = i == 0,
                 expectedConversation = convo,
             )
         }
@@ -981,5 +1003,49 @@ internal class SmsPartTracker(private val storageFile: File? = null) {
     companion object {
         private const val MAX_PERSISTED_ROWS = 200
         private const val STALE_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    }
+}
+
+/**
+ * Standard iOS Messages / Google Messages SMS reaction fallback phrasing.
+ * Both Apple Messages and Google Messages recognize these exact curly-quoted strings
+ * and display them as native reaction badges over carrier SMS.
+ */
+internal fun formatSmsReactionText(
+    emoji: String,
+    targetBody: String,
+    targetMediaType: String?,
+    add: Boolean,
+): String {
+    val cleanBody = targetBody.trim().replace('\n', ' ')
+    val target = if (cleanBody.isNotEmpty()) {
+        val snippet = if (cleanBody.length > 80) cleanBody.take(79) + "…" else cleanBody
+        "“$snippet”"
+    } else when {
+        targetMediaType?.startsWith("image/") == true -> "an image"
+        targetMediaType?.startsWith("video/") == true -> "a video"
+        targetMediaType?.startsWith("audio/") == true -> "an audio message"
+        else -> "an attachment"
+    }
+    return if (add) {
+        when (emoji) {
+            "❤️", "❤", "♥" -> "Loved $target"
+            "👍" -> "Liked $target"
+            "👎" -> "Disliked $target"
+            "😂" -> "Laughed at $target"
+            "‼️", "!!" -> "Emphasized $target"
+            "❓", "?" -> "Questioned $target"
+            else -> "Reacted $emoji to $target"
+        }
+    } else {
+        when (emoji) {
+            "❤️", "❤", "♥" -> "Removed a heart from $target"
+            "👍" -> "Removed a like from $target"
+            "👎" -> "Removed a dislike from $target"
+            "😂" -> "Removed a laugh from $target"
+            "‼️", "!!" -> "Removed an emphasis from $target"
+            "❓", "?" -> "Removed a question from $target"
+            else -> "Removed $emoji from $target"
+        }
     }
 }

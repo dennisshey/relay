@@ -104,6 +104,17 @@ class AviaryProtocolStore internal constructor(
         check(prefs.edit().putString(prefKey("$META$name"), value).commit()) { "Couldn't persist Signal keys" }
     }
 
+    /** Cache a contact's 32-byte profile key so GroupV2 creation can add them directly. */
+    internal fun saveProfileKey(aci: String, key: ByteArray) {
+        if (aci.isBlank() || key.size != 32) return
+        put("$PROFILE_KEY$aci", key)
+    }
+
+    internal fun profileKey(aci: String): ByteArray? =
+        prefs.getString(prefKey("$PROFILE_KEY$aci"), null)?.let { encoded ->
+            runCatching { java.util.Base64.getDecoder().decode(encoded) }.getOrNull()
+        }?.takeIf { it.size == 32 }
+
     /** Persist a full prekey set and its ids before anything is uploaded, so a retry uploads the same keys. */
     internal fun commitIdentityMaterial(keys: IdentityKeys) {
         storeSignedPreKey(keys.signedPreKey.id, keys.signedPreKey)
@@ -310,6 +321,7 @@ class AviaryProtocolStore internal constructor(
         private const val SESSION = "session."
         private const val IDENTITY = "identity."
         private const val SENDERKEY = "senderkey."
+        private const val PROFILE_KEY = "profilekey."
         private const val META = META_PREFIX
         private const val PNI_PREFIX = "pni."
 

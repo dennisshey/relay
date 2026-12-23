@@ -275,4 +275,163 @@ class LocalBackupTest {
             destDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun roundTripPreservesAllAccountCredentialsAndAllAttachmentKindsAndHidesSecretsInCiphertext() = runBlocking {
+        val sourceDir = Files.createTempDirectory("relay-src-allmedia").toFile()
+        val destDir = Files.createTempDirectory("relay-dst-allmedia").toFile()
+        try {
+            val sourceMedia = MediaStore(sourceDir)
+            val destMedia = MediaStore(destDir)
+            val videoBytes = "ftypmp42-video-payload".toByteArray()
+            val pdfBytes = "%PDF-1.4 sample document".toByteArray()
+            val vcardBytes = "BEGIN:VCARD\nFN:Maya\nEND:VCARD".toByteArray()
+            val videoPath = sourceMedia.save(videoBytes, "video/mp4")
+            val pdfPath = sourceMedia.save(pdfBytes, "application/pdf")
+            val vcardPath = sourceMedia.save(vcardBytes, "text/vcard")
+
+            val sourceRepo = InMemoryStore().repository()
+            val convo = sourceRepo.upsertConversation("signal", "aci-maya", "+13145550101", "Maya", InboxCategory.PRIMARY)
+            listOf(
+                Triple("m1", videoPath, "video/mp4"),
+                Triple("m2", pdfPath, "application/pdf"),
+                Triple("m3", vcardPath, "text/vcard"),
+            ).forEachIndexed { idx, (ext, path, mime) ->
+                sourceRepo.recordMessage(
+                    MessageEntity(
+                        conversationId = convo.id,
+                        transportId = "signal",
+                        externalId = ext,
+                        sender = "aci-maya",
+                        body = "",
+                        timestamp = 1_000L + idx,
+                        outgoing = false,
+                        status = MessageStatus.RECEIVED,
+                        mediaPath = path,
+                        mediaType = mime,
+                    ),
+                    expectedConversation = convo,
+                )
+            }
+
+            val accounts = BackupAccounts(
+                signalAccount = mapOf(
+                    "number" to "+13145550199",
+                    "aci" to "11111111-1111-4111-8111-111111111111",
+                    "device_id" to 2,
+                    "password" to "SUPER_SECRET_SIGNAL_PW",
+                    "aci_reg_id" to 12345,
+                    "profile_key" to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                ),
+                signalStore = mapOf(
+                    "signed.1" to "c2lnbmVkLXByZWtleQ==",
+                    "cooldown.messages.aci-maya" to 1_700_000_999_000L,
+                ),
+                contactNames = mapOf("aci-maya" to "Maya Chen"),
+                instagramAccount = mapOf(
+                    "user_id" to "42",
+                    "username" to "dennis",
+                    "session_id" to "SUPER_SECRET_IG_SESSION",
+                    "session_surface" to "web",
+                ),
+                instagramDevice = mapOf(
+                    "android_id" to "android-0123456789abcdef",
+                    "device_id" to "dev-uuid-1",
+                ),
+                imessagePrefs = mapOf(
+                    "mac_config" to "OABS_SECRET_HARDWARE_BLOB",
+                    "imessage_registered" to true,
+                    "name_photo_shared" to setOf("rec1|tel:+13145550101"),
+                ),
+                imessageFiles = listOf(
+                    BackupFile("state.plist", "PLIST_PRIVATE_PUSH_KEY".toByteArray()),
+                    BackupFile("keystore.plist", "KEYSTORE_SECRET_RSA".toByteArray()),
+                ),
+                imessageAdiFiles = listOf(
+                    BackupFile("adi.pb", "ADI_PROVISION_BYTES".toByteArray()),
+                ),
+            )
+
+            val exported = sourceRepo.exportBackupSnapshot().copy(accounts = accounts)
+            assertEquals(3, exported.attachments.size)
+
+            val encrypted = LocalBackup.encrypt(exported, "strong-passphrase".toCharArray(), iterations = 10_000)
+            val rawText = String(encrypted, Charsets.ISO_8859_1)
+            assertFalse(rawText.contains("SUPER_SECRET_SIGNAL_PW"))
+            assertFalse(rawText.contains("SUPER_SECRET_IG_SESSION"))
+            assertFalse(rawText.contains("OABS_SECRET_HARDWARE_BLOB"))
+            assertFalse(rawText.contains("PLIST_PRIVATE_PUSH_KEY"))
+            assertFalse(rawText.contains("KEYSTORE_SECRET_RSA"))
+
+            sourceDir.deleteRecursively()
+            val decrypted = LocalBackup.decrypt(encrypted, "strong-passphrase".toCharArray())
+            assertEquals(accounts, decrypted.accounts)
+            assertEquals(2, decrypted.accounts.signalAccount["device_id"])
+            assertEquals(1_700_000_999_000L, decrypted.accounts.signalStore["cooldown.messages.aci-maya"])
+            assertEquals(true, decrypted.accounts.imessagePrefs["imessage_registered"])
+            assertEquals(setOf("rec1|tel:+13145550101"), decrypted.accounts.imessagePrefs["name_photo_shared"])
+
+            val destRepo = InMemoryStore().repository()
+            destRepo.restoreBackupSnapshot(decrypted, destMedia)
+            val msgs = destRepo.messages(convo.id).first()
+            assertEquals(3, msgs.size)
+            assertArrayEquals(videoBytes, File(msgs[0].mediaPath!!).readBytes())
+            assertArrayEquals(pdfBytes, File(msgs[1].mediaPath!!).readBytes())
+            assertArrayEquals(vcardBytes, File(msgs[2].mediaPath!!).readBytes())
+        } finally {
+            sourceDir.deleteRecursively()
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyV1AndV2BackupsRemainReadableWithEmptyAccounts() {
+        val snap = sampleSnapshot()
+        val v1 = LocalBackup.encryptLegacy(snap, "legacy-pass".toCharArray(), version = 1, iterations = 10_000)
+        val decV1 = LocalBackup.decrypt(v1, "legacy-pass".toCharArray())
+        assertEquals(snap.conversations, decV1.conversations)
+        assertEquals(snap.messages, decV1.messages)
+        assertFalse(decV1.accounts.hasAny)
+
+        val snapWithAtt = snap.copy(attachments = listOf(BackupAttachment("/a.jpg", byteArrayOf(1, 2, 3))))
+        val v2 = LocalBackup.encryptLegacy(snapWithAtt, "legacy-pass".toCharArray(), version = 2, iterations = 10_000)
+        val decV2 = LocalBackup.decrypt(v2, "legacy-pass".toCharArray())
+        assertEquals(snapWithAtt.attachments, decV2.attachments)
+        assertFalse(decV2.accounts.hasAny)
+    }
+
+    @Test
+    fun accountBackupPathsRejectTraversalAndSkipBundledAdiLibs() {
+        assertTrue(LocalBackup.isSafeRelativeBackupPath("state.plist"))
+        assertTrue(LocalBackup.isSafeRelativeBackupPath("sub/adi.pb"))
+        assertFalse(LocalBackup.isSafeRelativeBackupPath(""))
+        assertFalse(LocalBackup.isSafeRelativeBackupPath("/etc/passwd"))
+        assertFalse(LocalBackup.isSafeRelativeBackupPath("../evil.plist"))
+        assertFalse(LocalBackup.isSafeRelativeBackupPath("a/../../evil"))
+        assertFalse(LocalBackup.isSafeRelativeBackupPath("a\\b"))
+        assertFalse(LocalBackup.isSafeRelativeBackupPath("lib/arm64-v8a/libCoreADI.so"))
+
+        val src = Files.createTempDirectory("relay-adi-src").toFile()
+        val dst = Files.createTempDirectory("relay-adi-dst").toFile()
+        try {
+            File(src, "adi.pb").writeBytes("prov".toByteArray())
+            File(src, "lib/arm64-v8a").apply { mkdirs() }
+            File(src, "lib/arm64-v8a/libCoreADI.so").writeBytes("huge-so".toByteArray())
+
+            val collected = AccountBackup.collectFiles(src, excludeRootDirs = setOf("lib"))
+            assertEquals(1, collected.size)
+            assertEquals("adi.pb", collected[0].name)
+
+            AccountBackup.restoreFiles(
+                dst,
+                collected + BackupFile("../escape.txt", "bad".toByteArray()),
+                clearExisting = false,
+            )
+            assertArrayEquals("prov".toByteArray(), File(dst, "adi.pb").readBytes())
+            assertFalse(File(dst.parentFile, "escape.txt").exists())
+        } finally {
+            src.deleteRecursively()
+            dst.deleteRecursively()
+        }
+    }
 }

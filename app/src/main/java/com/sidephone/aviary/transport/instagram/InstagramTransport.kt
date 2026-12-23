@@ -131,6 +131,14 @@ class InstagramTransport(
         startPolling()
     }
 
+    fun isLoggedIn(): Boolean = account.isLoggedIn
+
+    fun stopForRestore() {
+        pollJob?.cancel()
+        pollJob = null
+        failureStreak = 0
+    }
+
     fun logout() {
         pollJob?.cancel()
         pollJob = null
@@ -647,6 +655,33 @@ class InstagramTransport(
         Result.success(convo.id)
     }
 
+    /** Start a new Instagram DM group with [users] (2+ users) and optional [groupName]. */
+    suspend fun startGroup(users: List<InstagramApi.IgUser>, groupName: String? = null): Result<Long> =
+        withContext(Dispatchers.IO) {
+            if (!account.isLoggedIn) {
+                return@withContext Result.failure(IllegalStateException("Log in to Instagram first"))
+            }
+            val members = users.distinctBy { it.pk }
+            if (members.size < 2) {
+                return@withContext Result.failure(IllegalArgumentException("A group needs at least two people"))
+            }
+            val cleanName = groupName?.trim()?.takeIf { it.isNotEmpty() }
+            val threadId = api.createGroupThread(members.map { it.pk }, cleanName)
+                ?: return@withContext Result.failure(IllegalStateException("Couldn't create Instagram group"))
+            val memberNames = members.map { it.fullName.ifBlank { it.username } }
+            val title = cleanName ?: memberNames.joinToString(", ")
+            val address = members.joinToString(";") { it.username.ifBlank { it.pk } }
+            val convo = repo.upsertConversation(
+                transportId = ID,
+                externalId = threadId,
+                address = address,
+                title = title,
+                category = InboxCategory.PRIMARY,
+            )
+            if (cleanName != null) repo.setGroupName(convo.id, cleanName)
+            Result.success(convo.id)
+        }
+
     override suspend fun startConversation(address: String): Result<Long> = withContext(Dispatchers.IO) {
         val userId = api.resolveUserId(address)
             ?: return@withContext Result.failure(IllegalStateException("No Instagram user “$address”"))
@@ -668,26 +703,87 @@ class InstagramTransport(
         fileName: String?,
         caption: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        val mime = contentType ?: "image/jpeg"
-        if (!mime.startsWith("image/"))
-            return@withContext Result.failure(UnsupportedOperationException("Instagram only supports sending photos for now"))
-        // Optimistic local echo (keep original bytes for the bubble).
-        val localPath = runCatching { mediaStore.save(media, mime) }.getOrNull()
+        try {
+            val file = mediaStore.importStream(media.inputStream(), contentType)
+            sendMediaFile(conversation, file, contentType, fileName, caption)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
+    }
+
+    override suspend fun sendMediaFile(
+        conversation: ConversationEntity,
+        file: java.io.File,
+        contentType: String?,
+        fileName: String?,
+        caption: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!account.isLoggedIn) {
+            return@withContext Result.failure(IllegalStateException("Log in to Instagram first"))
+        }
+        val kind = classifyInstagramMedia(contentType, fileName ?: file.name, file.length())
+        if (kind is InstagramMediaKind.Unsupported) {
+            return@withContext Result.failure(UnsupportedOperationException(kind.reason))
+        }
+        val storedMime = when (kind) {
+            is InstagramMediaKind.Photo -> contentType ?: "image/jpeg"
+            is InstagramMediaKind.Video -> kind.entityType
+            is InstagramMediaKind.Voice -> "audio/mp4"
+            is InstagramMediaKind.Unsupported -> return@withContext Result.failure(UnsupportedOperationException(kind.reason))
+        }
+        val localFile = try {
+            mediaStore.importFile(file, storedMime)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { return@withContext Result.failure(e) }
         val rowId = repo.recordMessage(
             MessageEntity(
                 conversationId = conversation.id, transportId = ID, externalId = null,
                 sender = "me", body = caption, timestamp = System.currentTimeMillis(),
                 outgoing = true, status = MessageStatus.PENDING,
-                mediaPath = localPath, mediaType = mime,
+                mediaPath = localFile.absolutePath, mediaType = storedMime,
             ),
             expectedConversation = conversation,
         )
-        val itemId = api.sendPhoto(conversation.externalId, toJpeg(media))
-        repo.setSentResult(rowId, itemId, if (itemId != null) MessageStatus.SENT else MessageStatus.FAILED)
-        // Instagram photos carry no caption; send any caption as a follow-up text message.
-        if (itemId != null && caption.isNotBlank()) api.sendText(conversation.externalId, caption)
-        if (itemId != null) Result.success(Unit)
-        else Result.failure(IllegalStateException("Instagram photo send failed"))
+        val target = directTarget(conversation)
+        val res = dispatchMedia(target, localFile, kind)
+        val threadId = res.threadId ?: if (conversation.externalId.startsWith("user:") && res.itemId != null) {
+            api.threadIdForUser(conversation.externalId.removePrefix("user:"))
+        } else null
+        if (conversation.externalId.startsWith("user:") && threadId != null) {
+            repo.setConversationExternalId(conversation.id, threadId)
+        }
+        repo.setSentResult(rowId, res.itemId, if (res.itemId != null) MessageStatus.SENT else MessageStatus.FAILED)
+        val resolvedThreadId = threadId ?: conversation.externalId.takeUnless { it.startsWith("user:") }
+        if (res.itemId != null && caption.isNotBlank() && resolvedThreadId != null) {
+            api.sendText(resolvedThreadId, caption)
+        }
+        if (res.itemId != null) Result.success(Unit)
+        else Result.failure(IllegalStateException(mediaFailMessage(kind)))
+    }
+
+    override val supportsUnsend: Boolean get() = true
+
+    override suspend fun unsendMessage(
+        conversation: ConversationEntity,
+        message: MessageEntity,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!account.isLoggedIn) {
+            return@withContext Result.failure(IllegalStateException("Log in to Instagram first"))
+        }
+        if (!message.outgoing) {
+            return@withContext Result.failure(IllegalStateException("Can only unsend your own messages"))
+        }
+        val itemId = message.externalId
+            ?: return@withContext Result.failure(IllegalStateException("Message not sent yet"))
+        if (conversation.externalId.startsWith("user:")) {
+            return@withContext Result.failure(IllegalStateException("Thread not created yet"))
+        }
+        val ok = api.unsendMessage(conversation.externalId, itemId)
+        if (ok) {
+            repo.deleteMessageByExternal(ID, itemId)
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException("Instagram unsend failed"))
+        }
     }
 
     override suspend fun sendReaction(
@@ -709,12 +805,17 @@ class InstagramTransport(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         repo.setMessageStatus(message.id, MessageStatus.PENDING)
         val itemId = if (message.mediaPath != null) {
-            val bytes = runCatching { java.io.File(message.mediaPath).readBytes() }.getOrNull()
-            if (bytes == null) {
+            val file = java.io.File(message.mediaPath)
+            if (!file.isFile) {
                 repo.setMessageStatus(message.id, MessageStatus.FAILED)
-                return@withContext Result.failure(IllegalStateException("attachment file missing"))
+                return@withContext Result.failure(IllegalStateException("Attachment file missing"))
             }
-            api.sendPhoto(conversation.externalId, toJpeg(bytes))
+            val kind = classifyInstagramMedia(message.mediaType, file.name, file.length())
+            if (kind is InstagramMediaKind.Unsupported) {
+                repo.setMessageStatus(message.id, MessageStatus.FAILED)
+                return@withContext Result.failure(UnsupportedOperationException(kind.reason))
+            }
+            dispatchMedia(directTarget(conversation), file, kind).itemId
         } else {
             val replyItemId = message.replyToExternalId
             val replyContext = replyItemId?.let { replyContexts[it] ?: api.clientContextFor(it) }
@@ -723,6 +824,55 @@ class InstagramTransport(
         repo.setSentResult(message.id, itemId, if (itemId != null) MessageStatus.SENT else MessageStatus.FAILED)
         if (itemId != null) Result.success(Unit)
         else Result.failure(IllegalStateException("Instagram send failed"))
+    }
+
+    private fun directTarget(conversation: ConversationEntity): InstagramApi.DirectTarget =
+        if (conversation.externalId.startsWith("user:")) {
+            InstagramApi.DirectTarget.User(conversation.externalId.removePrefix("user:"))
+        } else {
+            InstagramApi.DirectTarget.Thread(conversation.externalId)
+        }
+
+    private fun dispatchMedia(
+        target: InstagramApi.DirectTarget,
+        file: java.io.File,
+        kind: InstagramMediaKind,
+    ): InstagramApi.NewThreadSend = when (kind) {
+        is InstagramMediaKind.Photo -> api.sendPhoto(target, toJpeg(file.readBytes()))
+        is InstagramMediaKind.Video -> {
+            val meta = probeVideoMeta(file)
+            api.sendVideo(target, file, kind.entityType, meta.width, meta.height, meta.durationMs)
+        }
+        is InstagramMediaKind.Voice -> {
+            val meta = probeVideoMeta(file)
+            api.sendVoice(target, file, meta.durationMs)
+        }
+        is InstagramMediaKind.Unsupported -> InstagramApi.NewThreadSend(null, null)
+    }
+
+    private data class MediaMeta(val width: Int, val height: Int, val durationMs: Long)
+
+    private fun probeVideoMeta(file: java.io.File): MediaMeta {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(file.absolutePath)
+            val w = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val dur = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (rot == 90 || rot == 270) MediaMeta(h, w, dur) else MediaMeta(w, h, dur)
+        } catch (_: Throwable) {
+            MediaMeta(0, 0, 0L)
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    private fun mediaFailMessage(kind: InstagramMediaKind): String = when (kind) {
+        is InstagramMediaKind.Photo -> "Instagram photo send failed"
+        is InstagramMediaKind.Video -> "Instagram video send failed"
+        is InstagramMediaKind.Voice -> "Instagram voice send failed"
+        is InstagramMediaKind.Unsupported -> kind.reason
     }
 
     /** Re-encode arbitrary image bytes to JPEG (Instagram's photo upload expects JPEG). */

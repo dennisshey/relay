@@ -317,6 +317,19 @@ internal class InMemoryStore {
             messages.entries.removeAll { it.value.transportId == transportId && it.value.externalId == externalId }
         }
 
+        override suspend fun deleteByExternalWithAttachments(
+            transportId: String,
+            baseExternalId: String,
+            escapedBase: String,
+        ) {
+            messages.entries.removeAll {
+                it.value.transportId == transportId && (
+                    it.value.externalId == baseExternalId ||
+                        it.value.externalId?.startsWith("$baseExternalId#") == true
+                    )
+            }
+        }
+
         override suspend fun deleteTransport(transportId: String) {
             messages.entries.removeAll { it.value.transportId == transportId }
         }

@@ -2,13 +2,15 @@ package com.sidephone.aviary.transport.instagram
 
 import android.util.Log
 import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -390,6 +392,46 @@ class InstagramApi(
     /** Result of first-message-to-a-new-recipient: the created message id and the thread it made. */
     data class NewThreadSend(val itemId: String?, val threadId: String?)
 
+    sealed interface DirectTarget {
+        data class Thread(val threadId: String) : DirectTarget
+        data class User(val userId: String) : DirectTarget
+    }
+
+    private fun FormBody.Builder.addTarget(target: DirectTarget): FormBody.Builder = apply {
+        when (target) {
+            is DirectTarget.Thread -> add("thread_ids", "[${target.threadId}]")
+            is DirectTarget.User -> add("recipient_users", "[[${target.userId}]]")
+        }
+    }
+
+    /** Create a new DM group thread with [userIds] (2+ numeric user pks). Returns thread_id or null. */
+    fun createGroupThread(userIds: List<String>, title: String? = null): String? {
+        val cleanIds = userIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.size < 2) return null
+        val transport = sessionTransport()
+        val form = FormBody.Builder()
+            .add("recipient_users", JSONArray(cleanIds).toString())
+            .add("_uuid", device.deviceId)
+            .deviceIfApp(transport.surface)
+        account.userId?.takeIf { it.isNotBlank() }?.let { form.add("_uid", it) }
+        account.csrfToken?.takeIf { it.isNotBlank() }?.let { form.add("_csrftoken", it) }
+        title?.trim()?.takeIf { it.isNotEmpty() }?.let { form.add("thread_title", it) }
+        val req = Request.Builder()
+            .url(InstagramLogin.directUrl(transport.base, "direct_v2/create_group_thread/"))
+            .post(form.build())
+            .applyHeaders(transport.headers)
+            .build()
+        execute(req).use { resp ->
+            capture(resp)
+            val body = resp.body?.string().orEmpty()
+            val threadId = if (resp.isSuccessful) parseCreatedGroupThreadId(body) else null
+            if (threadId == null) {
+                Log.w(TAG, "createGroupThread failed code=${resp.code} ${InstagramLogin.redactForLog(body)}")
+            }
+            return threadId
+        }
+    }
+
     /** Send the first message to a recipient by user id (creates the thread). */
     fun sendTextToUser(userId: String, text: String): NewThreadSend {
         val transport = sessionTransport()
@@ -584,16 +626,15 @@ class InstagramApi(
     }
 
     /**
-     * Send a JPEG photo to a DM thread: upload the bytes via rupload_igphoto, then configure the
-     * upload into the thread. Returns the server item_id on success, or null on failure. Optional
-     * reply params thread it as a swipe-to-reply (like [sendText]).
+     * Send a JPEG photo to a DM thread or new recipient: upload via rupload_igphoto, then configure
+     * the upload into the thread.
      */
     fun sendPhoto(
-        threadId: String,
+        target: DirectTarget,
         jpeg: ByteArray,
         repliedToItemId: String? = null,
         repliedToClientContext: String? = null,
-    ): String? {
+    ): NewThreadSend {
         val transport = sessionTransport()
         val uploadId = System.currentTimeMillis().toString()
         val name = "${uploadId}_0_${kotlin.random.Random.nextLong(1_000_000_000L, 9_999_999_999L)}"
@@ -620,13 +661,12 @@ class InstagramApi(
             val ok = runCatching {
                 JSONObject(resp.body?.string().orEmpty()).optString("status") == "ok"
             }.getOrDefault(false)
-            if (!ok) { Log.w(TAG, "photo rupload failed code=${resp.code}"); return null }
+            if (!ok) { Log.w(TAG, "photo rupload failed code=${resp.code}"); return NewThreadSend(null, null) }
         }
-        // Configure the uploaded photo into the thread.
         val clientContext = UUID.randomUUID().toString()
         val form = FormBody.Builder()
             .add("action", "send_item")
-            .add("thread_ids", "[$threadId]")
+            .addTarget(target)
             .add("client_context", clientContext)
             .add("mutation_token", clientContext)
             .deviceIfApp(transport.surface)
@@ -644,9 +684,194 @@ class InstagramApi(
             capture(resp)
             val json = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             if (json?.optString("status") != "ok") {
-                Log.w(TAG, "configure_photo failed code=${resp.code}"); return null
+                Log.w(TAG, "configure_photo failed code=${resp.code}")
+                return NewThreadSend(null, null)
             }
-            return json.optJSONObject("payload")?.optString("item_id")?.ifBlank { null }
+            val payload = json.optJSONObject("payload")
+            return NewThreadSend(
+                itemId = payload?.optString("item_id")?.ifBlank { null },
+                threadId = payload?.optString("thread_id")?.ifBlank { null },
+            )
+        }
+    }
+
+    /**
+     * Send an MP4/MOV video to a DM thread or new recipient: stream bytes via rupload_igvideo,
+     * then configure via direct_v2/threads/broadcast/configure_video/. Retries briefly on HTTP 202
+     * while Instagram finishes server-side transcoding.
+     */
+    fun sendVideo(
+        target: DirectTarget,
+        file: File,
+        entityType: String,
+        width: Int,
+        height: Int,
+        durationMs: Long,
+        repliedToItemId: String? = null,
+        repliedToClientContext: String? = null,
+    ): NewThreadSend {
+        val transport = sessionTransport()
+        val uploadId = System.currentTimeMillis().toString()
+        val name = "${uploadId}_0_${kotlin.random.Random.nextLong(1_000_000_000L, 9_999_999_999L)}"
+        val ruploadParams = videoRuploadParamsJson(uploadId, width, height, durationMs)
+        val uploadClient = http.newBuilder()
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+        val uploadReq = Request.Builder()
+            .url("${transport.origin}/rupload_igvideo/$name")
+            .post(file.asRequestBody("application/octet-stream".toMediaType()))
+            .applyHeaders(transport.headers)
+            .header("X-Instagram-Rupload-Params", ruploadParams)
+            .header("X-Entity-Type", entityType)
+            .header("Offset", "0")
+            .header("X-Entity-Name", name)
+            .header("X-Entity-Length", file.length().toString())
+            .header("X_FB_VIDEO_WATERFALL_ID", UUID.randomUUID().toString())
+            .build()
+        uploadClient.newCall(uploadReq).execute().use { resp ->
+            capture(resp)
+            val body = resp.body?.string().orEmpty()
+            val ok = resp.isSuccessful && runCatching {
+                JSONObject(body).optString("status") == "ok"
+            }.getOrDefault(false)
+            if (!ok) {
+                Log.w(TAG, "video rupload failed code=${resp.code} ${InstagramLogin.redactForLog(body)}")
+                return NewThreadSend(null, null)
+            }
+        }
+        val clientContext = UUID.randomUUID().toString()
+        repeat(4) { attempt ->
+            val form = FormBody.Builder()
+                .add("action", "send_item")
+                .addTarget(target)
+                .add("client_context", clientContext)
+                .add("mutation_token", clientContext)
+                .deviceIfApp(transport.surface)
+                .add("upload_id", uploadId)
+                .add("video_result", "")
+                .add("sampled", "true")
+            if (!repliedToItemId.isNullOrBlank()) {
+                form.add("replied_to_item_id", repliedToItemId)
+                if (!repliedToClientContext.isNullOrBlank())
+                    form.add("replied_to_client_context", repliedToClientContext)
+            }
+            val req = Request.Builder()
+                .url("${transport.base}/direct_v2/threads/broadcast/configure_video/")
+                .post(form.build()).applyHeaders(transport.headers).build()
+            execute(req).use { resp ->
+                capture(resp)
+                val body = resp.body?.string().orEmpty()
+                if (resp.code == 202 && attempt < 3) {
+                    Thread.sleep(1500L)
+                    return@repeat
+                }
+                val json = runCatching { JSONObject(body) }.getOrNull()
+                if (json?.optString("status") != "ok") {
+                    Log.w(TAG, "configure_video failed code=${resp.code} ${InstagramLogin.redactForLog(body)}")
+                    return NewThreadSend(null, null)
+                }
+                val payload = json.optJSONObject("payload")
+                return NewThreadSend(
+                    itemId = payload?.optString("item_id")?.ifBlank { null },
+                    threadId = payload?.optString("thread_id")?.ifBlank { null },
+                )
+            }
+        }
+        return NewThreadSend(null, null)
+    }
+
+    /**
+     * Send an AAC/MP4 voice clip via rupload_igvideo (media_type=11) + broadcast/share_voice/.
+     */
+    fun sendVoice(
+        target: DirectTarget,
+        file: File,
+        durationMs: Long,
+        repliedToItemId: String? = null,
+        repliedToClientContext: String? = null,
+    ): NewThreadSend {
+        val transport = sessionTransport()
+        val uploadId = System.currentTimeMillis().toString()
+        val name = "${uploadId}_0_${kotlin.random.Random.nextLong(1_000_000_000L, 9_999_999_999L)}"
+        val ruploadParams = voiceRuploadParamsJson(uploadId, durationMs)
+        val uploadReq = Request.Builder()
+            .url("${transport.origin}/rupload_igvideo/$name")
+            .post(file.asRequestBody("application/octet-stream".toMediaType()))
+            .applyHeaders(transport.headers)
+            .header("X-Instagram-Rupload-Params", ruploadParams)
+            .header("X-Entity-Type", "audio/mp4")
+            .header("Offset", "0")
+            .header("X-Entity-Name", name)
+            .header("X-Entity-Length", file.length().toString())
+            .header("X_FB_VIDEO_WATERFALL_ID", UUID.randomUUID().toString())
+            .build()
+        execute(uploadReq).use { resp ->
+            capture(resp)
+            val body = resp.body?.string().orEmpty()
+            val ok = resp.isSuccessful && runCatching {
+                JSONObject(body).optString("status") == "ok"
+            }.getOrDefault(false)
+            if (!ok) {
+                Log.w(TAG, "voice rupload failed code=${resp.code} ${InstagramLogin.redactForLog(body)}")
+                return NewThreadSend(null, null)
+            }
+        }
+        val clientContext = UUID.randomUUID().toString()
+        val form = FormBody.Builder()
+            .add("action", "send_item")
+            .addTarget(target)
+            .add("client_context", clientContext)
+            .add("mutation_token", clientContext)
+            .deviceIfApp(transport.surface)
+            .add("upload_id", uploadId)
+            .add("waveform", "[0.2,0.5,0.8,0.5,0.2]")
+            .add("waveform_sampling_frequency_hz", "10")
+        if (!repliedToItemId.isNullOrBlank()) {
+            form.add("replied_to_item_id", repliedToItemId)
+            if (!repliedToClientContext.isNullOrBlank())
+                form.add("replied_to_client_context", repliedToClientContext)
+        }
+        val req = Request.Builder()
+            .url("${transport.base}/direct_v2/threads/broadcast/share_voice/")
+            .post(form.build()).applyHeaders(transport.headers).build()
+        execute(req).use { resp ->
+            capture(resp)
+            val body = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(body) }.getOrNull()
+            if (json?.optString("status") != "ok") {
+                Log.w(TAG, "share_voice failed code=${resp.code} ${InstagramLogin.redactForLog(body)}")
+                return NewThreadSend(null, null)
+            }
+            val payload = json.optJSONObject("payload")
+            return NewThreadSend(
+                itemId = payload?.optString("item_id")?.ifBlank { null },
+                threadId = payload?.optString("thread_id")?.ifBlank { null },
+            )
+        }
+    }
+
+    /** Retract (unsend) one of our own DM items for everyone in [threadId]. */
+    fun unsendMessage(threadId: String, itemId: String): Boolean {
+        val transport = sessionTransport()
+        val clientContext = UUID.randomUUID().toString()
+        val form = FormBody.Builder()
+            .add("client_context", clientContext)
+            .add("mutation_token", clientContext)
+            .add("_uuid", device.deviceId)
+            .deviceIfApp(transport.surface)
+        account.csrfToken?.takeIf { it.isNotBlank() }?.let { form.add("_csrftoken", it) }
+        val req = Request.Builder()
+            .url("${transport.base}/direct_v2/threads/$threadId/items/$itemId/delete/")
+            .post(form.build())
+            .applyHeaders(transport.headers)
+            .build()
+        execute(req).use { resp ->
+            capture(resp)
+            val body = resp.body?.string().orEmpty()
+            val ok = resp.isSuccessful && runCatching { JSONObject(body).optString("status") == "ok" }.getOrDefault(false)
+            if (!ok) Log.w(TAG, "unsend failed code=${resp.code} ${InstagramLogin.redactForLog(body)}")
+            return ok
         }
     }
 
@@ -691,5 +916,101 @@ class InstagramApi(
 
     private fun String?.ifBlankOr(fallback: String) = this?.takeIf { it.isNotBlank() } ?: fallback
 
-    companion object { private const val TAG = "InstagramApi" }
+    companion object {
+        private const val TAG = "InstagramApi"
+        internal const val MAX_PHOTO_BYTES = 30L * 1024 * 1024
+        internal const val MAX_VIDEO_BYTES = 100L * 1024 * 1024
+        internal const val MAX_VOICE_BYTES = 25L * 1024 * 1024
+
+        internal fun videoRuploadParamsJson(
+            uploadId: String,
+            width: Int,
+            height: Int,
+            durationMs: Long,
+        ): String = JSONObject().apply {
+            put("retry_context", "{\"num_step_auto_retry\":0,\"num_reupload\":0,\"num_step_manual_retry\":0}")
+            put("media_type", "2")
+            put("xsharing_user_ids", "[]")
+            put("upload_id", uploadId)
+            put("is_direct", "1")
+            if (width > 0) put("upload_media_width", width.toString())
+            if (height > 0) put("upload_media_height", height.toString())
+            if (durationMs > 0) put("upload_media_duration_ms", durationMs.toString())
+        }.toString()
+
+        internal fun voiceRuploadParamsJson(uploadId: String, durationMs: Long): String = JSONObject().apply {
+            put("retry_context", "{\"num_step_auto_retry\":0,\"num_reupload\":0,\"num_step_manual_retry\":0}")
+            put("media_type", "11")
+            put("is_direct_voice", "1")
+            put("xsharing_user_ids", "[]")
+            put("upload_id", uploadId)
+            if (durationMs > 0) put("upload_media_duration_ms", durationMs.toString())
+        }.toString()
+
+        internal fun parseCreatedGroupThreadId(body: String): String? {
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+            if (json.optString("status") != "ok") return null
+            return json.optString("thread_id").ifBlank { null }
+                ?: json.optJSONObject("thread")?.optString("thread_id")?.ifBlank { null }
+        }
+    }
+}
+
+internal sealed interface InstagramMediaKind {
+    data object Photo : InstagramMediaKind
+    data class Video(val entityType: String) : InstagramMediaKind
+    data object Voice : InstagramMediaKind
+    data class Unsupported(val reason: String) : InstagramMediaKind
+}
+
+internal fun classifyInstagramMedia(
+    contentType: String?,
+    fileName: String?,
+    sizeBytes: Long,
+): InstagramMediaKind {
+    val rawMime = contentType?.substringBefore(';')?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+    val mime = if (rawMime != null && rawMime != "application/octet-stream") {
+        rawMime
+    } else when (ext) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "heic", "heif" -> "image/heic"
+        "mp4", "m4v" -> "video/mp4"
+        "mov" -> "video/quicktime"
+        "3gp" -> "video/3gpp"
+        "m4a", "aac" -> "audio/mp4"
+        else -> rawMime ?: "application/octet-stream"
+    }
+    return when {
+        mime.startsWith("image/") -> {
+            if (sizeBytes > InstagramApi.MAX_PHOTO_BYTES) {
+                InstagramMediaKind.Unsupported("Photo is over Instagram's 30 MB limit")
+            } else InstagramMediaKind.Photo
+        }
+        mime.startsWith("video/") -> when (mime) {
+            "video/mp4", "video/m4v", "video/x-m4v", "video/3gpp" -> {
+                if (sizeBytes > InstagramApi.MAX_VIDEO_BYTES) {
+                    InstagramMediaKind.Unsupported("Video is over Instagram's 100 MB limit")
+                } else InstagramMediaKind.Video("video/mp4")
+            }
+            "video/quicktime" -> {
+                if (sizeBytes > InstagramApi.MAX_VIDEO_BYTES) {
+                    InstagramMediaKind.Unsupported("Video is over Instagram's 100 MB limit")
+                } else InstagramMediaKind.Video("video/quicktime")
+            }
+            else -> InstagramMediaKind.Unsupported("Instagram only supports MP4 or MOV videos")
+        }
+        mime.startsWith("audio/") -> when (mime) {
+            "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac" -> {
+                if (sizeBytes > InstagramApi.MAX_VOICE_BYTES) {
+                    InstagramMediaKind.Unsupported("Voice clip is over Instagram's 25 MB limit")
+                } else InstagramMediaKind.Voice
+            }
+            else -> InstagramMediaKind.Unsupported("Instagram only supports MP4/M4A voice clips")
+        }
+        else -> InstagramMediaKind.Unsupported("Instagram doesn't support sending files")
+    }
 }

@@ -314,39 +314,52 @@ fun ThreadScreen(
     }
 
     val context = androidx.compose.ui.platform.LocalContext.current
-    fun sendPickedAttachment(uri: android.net.Uri) {
+    fun sendPickedAttachments(uris: List<android.net.Uri>) {
         val c = convo ?: return
+        if (uris.isEmpty()) return
         val caption = draft.trim()
         scope.launch {
-            try {
-                val (file, type, name) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    val type = context.contentResolver.getType(uri)
-                    val file = context.contentResolver.openInputStream(uri)?.use {
-                        com.sidephone.aviary.data.MediaStore(context).importStream(it, type)
-                    } ?: error("Couldn't open attachment")
-                    android.util.Log.i(
-                        "SignalAttachments",
-                        "stage=picked bytes=${file.length()} mime=${type ?: "unknown"}",
-                    )
-                    Triple(file, type, displayName(context, uri))
-                }
-                // The upload belongs to the app, not this composable's lifetime. Navigating
-                // away must not cancel the final status update and strand a PENDING row.
-                val result = app.appScope.async(kotlinx.coroutines.Dispatchers.IO) {
-                    app.router.resolve(c).sendMediaFile(c, file, type, name, caption)
-                }.await()
-                result.onFailure { snackbar.showSnackbar(it.message ?: "Couldn't send attachment") }
-                if (result.isSuccess && draft.trim() == caption) draft = ""
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Couldn't read attachment") }
+            val result = app.appScope.async(kotlinx.coroutines.Dispatchers.IO) {
+                val transport = app.router.resolve(c)
+                val store = com.sidephone.aviary.data.MediaStore(context)
+                sendAttachmentBatch(
+                    items = uris,
+                    labelFor = { uri -> displayName(context, uri) ?: "Attachment" },
+                    sendOne = { uri, isFirst ->
+                        val type = context.contentResolver.getType(uri)
+                        val name = displayName(context, uri)
+                        val file = context.contentResolver.openInputStream(uri)?.use {
+                            store.importStream(it, type)
+                        } ?: return@sendAttachmentBatch Result.failure(IllegalStateException("Couldn't open attachment"))
+                        android.util.Log.i(
+                            "SignalAttachments",
+                            "stage=picked bytes=${file.length()} mime=${type ?: "unknown"}",
+                        )
+                        transport.sendMediaFile(c, file, type, name, if (isFirst) caption else "")
+                    },
+                )
+            }.await()
+            if (result.any { it is BatchAttachmentOutcome.Sent } && draft.trim() == caption) {
+                draft = ""
+            }
+            formatBatchAttachmentFailures(result)?.let { message ->
+                snackbar.showSnackbar(
+                    message = message,
+                    duration = if (result.size > 1) {
+                        androidx.compose.material3.SnackbarDuration.Long
+                    } else {
+                        androidx.compose.material3.SnackbarDuration.Short
+                    },
+                )
+            }
         }
     }
     val pickMedia = rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) sendPickedAttachment(uri) }
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris -> if (uris.isNotEmpty()) sendPickedAttachments(uris) }
     val pickFile = rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.GetContent()
-    ) { uri -> if (uri != null) sendPickedAttachment(uri) }
+        androidx.activity.result.contract.ActivityResultContracts.GetMultipleContents()
+    ) { uris -> if (uris.isNotEmpty()) sendPickedAttachments(uris) }
     var attachMenuOpen by remember { mutableStateOf(false) }
     var topMenuOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<String?>(null) }
@@ -1493,6 +1506,54 @@ private fun MessageBubble(
             )
         }
     }
+}
+
+/** Per-item outcome for sending a batch of picked attachments. */
+internal sealed interface BatchAttachmentOutcome {
+    val label: String
+    data class Sent(override val label: String) : BatchAttachmentOutcome
+    data class Failed(override val label: String, val reason: String) : BatchAttachmentOutcome
+}
+
+/**
+ * Send picked attachments sequentially in selection order. A failure on one item is recorded
+ * without aborting the remaining items, so every valid attachment still goes out.
+ */
+internal suspend fun <T> sendAttachmentBatch(
+    items: List<T>,
+    labelFor: (T) -> String,
+    sendOne: suspend (item: T, isFirst: Boolean) -> Result<Unit>,
+): List<BatchAttachmentOutcome> {
+    val outcomes = ArrayList<BatchAttachmentOutcome>(items.size)
+    items.forEachIndexed { idx, item ->
+        val label = labelFor(item).ifBlank { "Item ${idx + 1}" }
+        val res = try {
+            sendOne(item, idx == 0)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+        outcomes += res.fold(
+            onSuccess = { BatchAttachmentOutcome.Sent(label) },
+            onFailure = { BatchAttachmentOutcome.Failed(label, it.message?.ifBlank { null } ?: "Send failed") },
+        )
+    }
+    return outcomes
+}
+
+/** Plain, per-item failure message for a batch send, or null when every item succeeded. */
+internal fun formatBatchAttachmentFailures(outcomes: List<BatchAttachmentOutcome>): String? {
+    val failed = outcomes.filterIsInstance<BatchAttachmentOutcome.Failed>()
+    if (failed.isEmpty()) return null
+    if (outcomes.size == 1) {
+        val f = failed.first()
+        return if (f.label == "Attachment") f.reason else "${f.label}: ${f.reason}"
+    }
+    val sentCount = outcomes.size - failed.size
+    val detail = failed.joinToString("; ") { "${it.label}: ${it.reason}" }
+    return if (sentCount > 0) "Sent $sentCount of ${outcomes.size}. Failed: $detail"
+    else "Couldn't send ${failed.size} items: $detail"
 }
 
 /** Our own reaction emoji on a message (stored under key "me"), or null if none. */

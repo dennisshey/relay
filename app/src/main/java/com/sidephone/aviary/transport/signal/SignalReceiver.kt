@@ -610,8 +610,28 @@ class SignalReceiver(
             return
         }
 
+        // Remote delete (DataMessage.delete, field 17): sender retracted a previously sent message.
+        // Scoped to the verified sender (or our own outgoing row via SyncMessage.sent) so nobody
+        // can delete another participant's message.
+        MiniProto.bytesField(dm, 17)?.let { deleteBytes ->
+            val targetTs = MiniProto.varintField(MiniProto.parse(deleteBytes), 1) ?: return
+            val targetExternalId = if (outgoing) "out:$targetTs" else "$fromAci:$targetTs"
+            repo.deleteMessageWithAttachmentsByExternal(SignalTransport.ID, targetExternalId)
+            return
+        }
+
         val text = MiniProto.stringField(dm, 1) // body
         val attachmentBytes = dm.mapNotNull { if (it.number == 2) it.bytes else null }
+        val profileKey = MiniProto.bytesField(dm, 6)
+        if (profileKey != null && profileKey.size == 32) {
+            if (outgoing) {
+                if (account.profileKey == null || !account.profileKey!!.contentEquals(profileKey)) {
+                    account.profileKey = profileKey
+                }
+            } else {
+                store.saveProfileKey(fromAci, profileKey)
+            }
+        }
         if (text == null && attachmentBytes.isEmpty()) return
 
         // Quote (DataMessage.quote, field 8): this message replies to another. The quote
@@ -632,7 +652,6 @@ class SignalReceiver(
                 ?: repo.bodyForExternal(SignalTransport.ID, replyToExternalId!!)?.take(90)
         }
         val groupMasterKey = MiniProto.bytesField(dm, 15)?.let { MiniProto.bytesField(MiniProto.parse(it), 1) }
-        val profileKey = MiniProto.bytesField(dm, 6)
         val ts = MiniProto.varintField(dm, 7) ?: serverTimestamp
 
         val downloaded = mutableListOf<Pair<String, String?>>()
@@ -865,13 +884,20 @@ class SignalReceiver(
         }
     }
 
-    /** Fetch the group's title + avatar and rename the thread. */
+    /** Fetch the group's title + avatar and rename the thread. Also caches member profile keys. */
     private fun resolveGroupName(masterKey: ByteArray, convoId: Long, externalId: String) {
         val aci = account.aci ?: return
         val pni = account.pni ?: return
         scope.launch(Dispatchers.IO) {
             val info = SignalGroups(SignalTrust.okHttpClient(context))
                 .fetch(account.authToken(), aci, pni, masterKey, includeAvatar = true)
+            info.memberProfileKeys.forEach { (memberAci, key) ->
+                if (memberAci.equals(aci, ignoreCase = true)) {
+                    if (account.profileKey == null) account.profileKey = key
+                } else {
+                    store.saveProfileKey(memberAci, key)
+                }
+            }
             info.avatar?.let { avatarStore.save(externalId, it) }
             info.title?.let { repo.setConversationTitle(convoId, it) }
         }
