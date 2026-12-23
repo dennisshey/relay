@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -371,8 +372,8 @@ private fun SignalPicker(
         if (idx >= 0) selected.removeAt(idx) else selected.add(candidate)
     }
 
-    LazyColumn(Modifier.fillMaxSize()) {
-        item("groupControls") {
+    PinnedGroupPicker(
+        controls = {
             GroupPickerControls(
                 groupMode = groupMode,
                 selectedLabels = selected.map { it.label },
@@ -389,8 +390,8 @@ private fun SignalPicker(
                 onGroupNameChange = { groupName = it },
                 onStart = { onStartGroup(selected.map { it.id }, groupName.trim().ifBlank { null }) },
             )
-            HairlineDivider()
-        }
+        },
+    ) {
         items(convos, key = { "c${it.id}" }) { c ->
             val picked = groupMode && selected.any { it.id.equals(c.externalId, ignoreCase = true) }
             ContactRow(c.displayTitle, null, !busy, checked = if (groupMode) picked else null) {
@@ -452,8 +453,8 @@ private fun InstagramPicker(
         if (idx >= 0) selected.removeAt(idx) else selected.add(user)
     }
 
-    LazyColumn(Modifier.fillMaxSize()) {
-        item("groupControls") {
+    PinnedGroupPicker(
+        controls = {
             GroupPickerControls(
                 groupMode = groupMode,
                 selectedLabels = selected.map { it.fullName.ifBlank { "@${it.username}" } },
@@ -470,8 +471,8 @@ private fun InstagramPicker(
                 onGroupNameChange = { groupName = it },
                 onStart = { onStartGroup(selected.toList(), groupName.trim().ifBlank { null }) },
             )
-            HairlineDivider()
-        }
+        },
+    ) {
         items(results, key = { it.pk }) { u ->
             val picked = groupMode && selected.any { it.pk == u.pk }
             ContactRow(
@@ -493,6 +494,34 @@ internal const val INSTAGRAM_GROUP_MIN_MEMBERS = 2
 internal fun canStartGroup(selectedCount: Int, minMembers: Int): Boolean =
     selectedCount >= minMembers
 
+internal data class GroupPickerControlsState(
+    val toggleLabel: String,
+    val startLabel: String?,
+    val showGroupNameField: Boolean,
+)
+
+internal fun groupPickerControlsState(
+    groupMode: Boolean,
+    selectedCount: Int,
+    minMembers: Int,
+): GroupPickerControlsState = GroupPickerControlsState(
+    toggleLabel = if (groupMode) "Cancel" else "New group",
+    startLabel = if (groupMode && canStartGroup(selectedCount, minMembers)) "Start ($selectedCount)" else null,
+    showGroupNameField = groupMode,
+)
+
+@Composable
+private fun PinnedGroupPicker(
+    controls: @Composable () -> Unit,
+    listContent: LazyListScope.() -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        controls()
+        HairlineDivider()
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), content = listContent)
+    }
+}
+
 @Composable
 private fun GroupPickerControls(
     groupMode: Boolean,
@@ -504,67 +533,70 @@ private fun GroupPickerControls(
     onGroupNameChange: (String) -> Unit,
     onStart: () -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth().padding(bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        TextButton(onClick = onToggleGroupMode) {
-            Text(
-                if (groupMode) "Cancel" else "New group",
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.Medium,
-            )
-        }
-        if (groupMode && canStartGroup(selectedLabels.size, minMembers)) {
-            Spacer(Modifier.weight(1f))
-            Button(onClick = onStart, enabled = !busy) {
-                Text("Start (${selectedLabels.size})")
+    val state = groupPickerControlsState(groupMode, selectedLabels.size, minMembers)
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onToggleGroupMode) {
+                Text(
+                    state.toggleLabel,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            state.startLabel?.let { label ->
+                Spacer(Modifier.weight(1f))
+                Button(onClick = onStart, enabled = !busy) {
+                    Text(label)
+                }
             }
         }
-    }
-    if (groupMode) {
-        BasicTextField(
-            value = groupName,
-            onValueChange = onGroupNameChange,
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-                fontSize = 14.sp,
-            ),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-            decorationBox = { inner ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.secondaryContainer)
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.weight(1f)) {
-                        if (groupName.isEmpty()) {
-                            Text(
-                                "Group name (optional)",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.outline,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+        if (state.showGroupNameField) {
+            BasicTextField(
+                value = groupName,
+                onValueChange = onGroupNameChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 14.sp,
+                ),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                decorationBox = { inner ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.secondaryContainer)
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            if (groupName.isEmpty()) {
+                                Text(
+                                    "Group name (optional)",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            inner()
                         }
-                        inner()
                     }
-                }
-            },
-        )
-        if (selectedLabels.isNotEmpty()) {
-            Text(
-                selectedLabels.joinToString(", "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                },
             )
+            if (selectedLabels.isNotEmpty()) {
+                Text(
+                    selectedLabels.joinToString(", "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                )
+            }
         }
     }
 }
