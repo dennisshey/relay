@@ -89,7 +89,7 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
 
                     is SignalTransport.LinkState.AwaitingScan -> {
                         Text(
-                            "If Signal is on this phone, open it to confirm. Otherwise scan this QR code in Signal on your other phone.",
+                            "Signal on this phone opens, but it still asks you to scan this QR code. Scan it with Signal on another phone.",
                             textAlign = TextAlign.Center,
                             style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                         )
