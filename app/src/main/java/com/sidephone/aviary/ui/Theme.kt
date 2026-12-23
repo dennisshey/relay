@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -38,6 +39,12 @@ import androidx.compose.ui.unit.sp
 import com.sidephone.aviary.data.Protocol
 
 val Protocol.color: Color get() = Color(colorArgb)
+
+/** True for narrow viewports like 480x640 at xhdpi (240dp); false for hdpi (320dp) and wider. */
+internal fun isCompactWidthDp(screenWidthDp: Int): Boolean = screenWidthDp < 280
+
+@Composable
+fun isCompactWidth(): Boolean = isCompactWidthDp(LocalConfiguration.current.screenWidthDp)
 
 /** iMessage/Signal palette: white/black grounds, iOS blue accent, light grey incoming bubbles. */
 object IOSColors {
@@ -143,20 +150,21 @@ fun SegmentedControl(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val compact = isCompactWidth()
     val dark = isSystemInDarkTheme()
     val trackColor = if (dark) IOSColors.IncomingDark else IOSColors.IncomingLight
     val selectedColor = if (dark) IOSColors.SegmentSelectedDark else Color.White
     Row(
         modifier = modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .height(if (compact) 26.dp else 34.dp)
+            .clip(RoundedCornerShape(if (compact) 8.dp else 10.dp))
             .background(trackColor)
-            .padding(2.5.dp),
+            .padding(if (compact) 2.dp else 2.5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         options.forEachIndexed { index, label ->
             val selected = index == selectedIndex
-            val itemShape = RoundedCornerShape(8.dp)
+            val itemShape = RoundedCornerShape(if (compact) 6.dp else 8.dp)
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -171,7 +179,7 @@ fun SegmentedControl(
             ) {
                 Text(
                     label,
-                    fontSize = 14.sp,
+                    fontSize = if (compact) 11.sp else 14.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (selected) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurfaceVariant,

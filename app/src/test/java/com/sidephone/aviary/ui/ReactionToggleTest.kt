@@ -43,4 +43,11 @@ class ReactionToggleTest {
         val weekday = formatInboxTime(threeDaysAgo, now)
         assertTrue("Expected short weekday, got '$weekday'", weekday.length in 2..4 && weekday != "Yesterday")
     }
+
+    @Test
+    fun compactWidthTriggersForXhdpiNotHdpi() {
+        assertTrue(isCompactWidthDp(240))
+        assertFalse(isCompactWidthDp(320))
+        assertFalse(isCompactWidthDp(360))
+    }
 }

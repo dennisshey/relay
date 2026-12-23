@@ -364,6 +364,7 @@ fun ThreadScreen(
     // keeps the bar: that keyboard costs no screen. Back still works either way — the first back
     // gesture closes the on-screen keyboard and the bar comes straight back.
     val keyboardUp = rememberOnScreenKeyboardVisible()
+    val compact = isCompactWidth()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -374,53 +375,65 @@ fun ThreadScreen(
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
-                        .padding(start = 2.dp, end = 4.dp),
+                        .height(if (compact) 42.dp else 54.dp)
+                        .padding(
+                            start = if (compact) 1.dp else 2.dp,
+                            end = if (compact) 3.dp else 4.dp,
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.size(if (compact) 32.dp else 40.dp),
+                    ) {
                         Icon(
                             Icons.Filled.ChevronLeft,
                             contentDescription = "Back",
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(30.dp),
+                            modifier = Modifier.size(if (compact) 24.dp else 30.dp),
                         )
                     }
                     convo?.let {
                         val avatarPath = remember(it.externalId, it.lastMessageAt) {
                             app.avatarStore.path(it.externalId)
                         }
-                        ConversationAvatar(it, 34.dp, avatarPath)
+                        ConversationAvatar(it, if (compact) 26.dp else 34.dp, avatarPath)
                     }
-                    Column(Modifier.weight(1f).padding(start = 8.dp)) {
+                    Column(Modifier.weight(1f).padding(start = if (compact) 6.dp else 8.dp)) {
                         Text(
                             convo?.displayTitle ?: "",
-                            fontSize = 18.sp,
-                            lineHeight = 20.sp,
+                            fontSize = if (compact) 14.sp else 18.sp,
+                            lineHeight = if (compact) 16.sp else 20.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onBackground,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(6.dp).background(sendProtocol.color, CircleShape))
-                            Spacer(Modifier.width(4.dp))
+                            Box(
+                                Modifier.size(if (compact) 5.dp else 6.dp)
+                                    .background(sendProtocol.color, CircleShape)
+                            )
+                            Spacer(Modifier.width(if (compact) 3.dp else 4.dp))
                             Text(
                                 sendProtocol.displayName,
-                                fontSize = 12.sp,
-                                lineHeight = 14.sp,
+                                fontSize = if (compact) 9.5.sp else 12.sp,
+                                lineHeight = if (compact) 11.sp else 14.sp,
                                 color = MaterialTheme.colorScheme.outline,
                                 maxLines = 1,
                             )
                         }
                     }
                     Box {
-                        IconButton(onClick = { topMenuOpen = true }, modifier = Modifier.size(38.dp)) {
+                        IconButton(
+                            onClick = { topMenuOpen = true },
+                            modifier = Modifier.size(if (compact) 32.dp else 38.dp),
+                        ) {
                             Icon(
                                 Icons.Filled.MoreVert,
                                 contentDescription = "More",
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp),
+                                modifier = Modifier.size(if (compact) 18.dp else 22.dp),
                             )
                         }
                         DropdownMenu(expanded = topMenuOpen, onDismissRequest = { topMenuOpen = false }) {
@@ -565,7 +578,11 @@ fun ThreadScreen(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                contentPadding = if (compact) {
+                    PaddingValues(horizontal = 9.dp, vertical = 6.dp)
+                } else {
+                    PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                },
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 val isGroup = convo?.isGroup == true
@@ -595,10 +612,14 @@ fun ThreadScreen(
                                     append(" ")
                                     append(separator.second)
                                 },
-                                fontSize = 12.sp,
+                                fontSize = if (compact) 9.5.sp else 12.sp,
+                                lineHeight = if (compact) 12.sp else 16.sp,
                                 color = MaterialTheme.colorScheme.outline,
                                 textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp),
+                                modifier = Modifier.fillMaxWidth().padding(
+                                    top = if (compact) 6.dp else 12.dp,
+                                    bottom = if (compact) 4.dp else 6.dp,
+                                ),
                             )
                         }
                         // The quoted (replied-to) message, if it's loaded in this thread.
@@ -681,7 +702,10 @@ fun ThreadScreen(
                                     }
                                 }
                             },
-                            topSpacing = if (separator == null && newBlock && index > 0) 8.dp else 0.dp,
+                            topSpacing = if (separator == null && newBlock && index > 0) {
+                                if (compact) 6.dp else 8.dp
+                            } else 0.dp,
+                            compact = compact,
                         )
                     }
                 }
@@ -727,6 +751,7 @@ fun ThreadScreen(
                 draft = draft,
                 onDraftChange = { draft = it },
                 sendProtocol = sendProtocol,
+                compact = compact,
                 mentionCandidates = mentionCandidates,
                 onMentionInserted = { aci, token ->
                     draftMentions.add(com.sidephone.aviary.transport.signal.SignalTransport.Mention(aci, token))
@@ -1148,6 +1173,7 @@ private fun MessageBubble(
     canEdit: Boolean = false,
     canUnsend: Boolean = false,
     topSpacing: androidx.compose.ui.unit.Dp = 0.dp,
+    compact: Boolean = false,
 ) {
     val clipboard = LocalClipboardManager.current
     var menuOpen by remember { mutableStateOf(false) }
@@ -1208,7 +1234,7 @@ private fun MessageBubble(
                     }
                     Box(
                         Modifier
-                            .widthIn(max = 215.dp)
+                            .widthIn(max = if (compact) 165.dp else 215.dp)
                             .clip(quoteShape)
                             .border(1.5.dp, ghostColor, quoteShape)
                             .padding(horizontal = 12.dp, vertical = 6.dp)
@@ -1265,11 +1291,20 @@ private fun MessageBubble(
         }
         val hasThumb = msg.mediaPath != null && (isImage || isVideo)
         // Fully rounded within a block; only the last bubble gets the tail corner.
+        val bubbleRadius = if (compact) 14.dp else 18.dp
+        val tailRadius = if (compact) 4.dp else 5.dp
         val bubbleShape = RoundedCornerShape(
-            topStart = 18.dp, topEnd = 18.dp,
-            bottomStart = if (!msg.outgoing && lastInBlock) 5.dp else 18.dp,
-            bottomEnd = if (msg.outgoing && lastInBlock) 5.dp else 18.dp,
+            topStart = bubbleRadius, topEnd = bubbleRadius,
+            bottomStart = if (!msg.outgoing && lastInBlock) tailRadius else bubbleRadius,
+            bottomEnd = if (msg.outgoing && lastInBlock) tailRadius else bubbleRadius,
         )
+        val bubbleTextStyle = if (compact) {
+            MaterialTheme.typography.bodyLarge.copy(fontSize = 12.5.sp, lineHeight = 16.5.sp)
+        } else {
+            MaterialTheme.typography.bodyLarge
+        }
+        val mediaMaxW = if (compact) 180.dp else 240.dp
+        val mediaMaxH = if (compact) 240.dp else 320.dp
         val reactions = remember(msg.reactions) { reactionEmojis(msg.reactions) }
         Box {
             if (hasThumb && msg.body.isBlank()) {
@@ -1278,13 +1313,13 @@ private fun MessageBubble(
                     imagePath = posterPath,
                     videoSource = videoSource,
                     shape = bubbleShape,
-                    modifier = Modifier.widthIn(max = 240.dp).heightIn(max = 320.dp),
+                    modifier = Modifier.widthIn(max = mediaMaxW).heightIn(max = mediaMaxH),
                     onLongClick = { menuOpen = true },
                 )
             } else {
                 Box(
                     Modifier
-                        .widthIn(max = 280.dp)
+                        .widthIn(max = if (compact) 194.dp else 280.dp)
                         .clip(bubbleShape)
                         .background(
                             color = if (msg.outgoing) MaterialTheme.colorScheme.primary
@@ -1294,7 +1329,10 @@ private fun MessageBubble(
                             onClick = {},
                             onLongClick = { menuOpen = true },
                         )
-                        .padding(horizontal = 13.dp, vertical = 8.dp)
+                        .padding(
+                            horizontal = if (compact) 10.dp else 13.dp,
+                            vertical = if (compact) 6.dp else 8.dp,
+                        )
                 ) {
                     Column {
                         when {
@@ -1302,7 +1340,7 @@ private fun MessageBubble(
                                 imagePath = posterPath,
                                 videoSource = videoSource,
                                 shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.widthIn(max = 240.dp).heightIn(max = 320.dp),
+                                modifier = Modifier.widthIn(max = mediaMaxW).heightIn(max = mediaMaxH),
                                 onLongClick = { menuOpen = true },
                             )
                             isAudio && msg.mediaPath != null -> VoiceMessage(
@@ -1317,7 +1355,7 @@ private fun MessageBubble(
                                     mediaLabel(msg.mediaType),
                                     color = if (msg.outgoing) Color.White
                                     else MaterialTheme.colorScheme.onSecondaryContainer,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    style = bubbleTextStyle,
                                     textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
                                     modifier = Modifier.clickable { openAttachment(ctx, msg.mediaPath!!, msg.mediaType) },
                                 )
@@ -1328,7 +1366,7 @@ private fun MessageBubble(
                                 msg.body,
                                 color = if (msg.outgoing) Color.White
                                 else MaterialTheme.colorScheme.onSecondaryContainer,
-                                style = MaterialTheme.typography.bodyLarge,
+                                style = bubbleTextStyle,
                                 modifier = if (msg.mediaPath != null) Modifier.padding(top = 6.dp) else Modifier,
                             )
                         }
@@ -1440,11 +1478,18 @@ private fun MessageBubble(
         if (msg.outgoing && receiptText != null && (showReceipt || msg.status == MessageStatus.FAILED)) {
             Text(
                 receiptText,
-                style = MaterialTheme.typography.labelSmall,
+                style = if (compact) {
+                    MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 12.sp)
+                } else {
+                    MaterialTheme.typography.labelSmall
+                },
                 fontWeight = if (msg.status == MessageStatus.READ) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (msg.status == MessageStatus.FAILED)
                     MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
-                modifier = Modifier.padding(top = 2.dp, end = 4.dp)
+                modifier = Modifier.padding(
+                    top = if (compact) 1.5.dp else 2.dp,
+                    end = if (compact) 3.dp else 4.dp,
+                )
             )
         }
     }
@@ -1700,6 +1745,7 @@ private fun Composer(
     onAttach: () -> Unit,
     onSend: () -> Unit,
     onSendVoice: (ByteArray) -> Unit,
+    compact: Boolean = false,
     mentionCandidates: List<Pair<String, String>> = emptyList(), // (aci, display name)
     onMentionInserted: (aci: String, token: String) -> Unit = { _, _ -> },
 ) {
@@ -1787,22 +1833,31 @@ private fun Composer(
     // padding, so when the row got squeezed the padding held and the text line absorbed the loss
     // — typing showed up as a one-pixel sliver. This row now needs ~48dp, and the field below
     // controls its own padding so it can't happen again.
+    val buttonSize = if (compact) 32.dp else 40.dp
+    val composerTextStyle = if (compact) {
+        MaterialTheme.typography.bodyLarge.copy(fontSize = 13.sp, lineHeight = 17.sp)
+    } else {
+        MaterialTheme.typography.bodyLarge
+    }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().padding(
+            horizontal = if (compact) 6.dp else 8.dp,
+            vertical = if (compact) 5.dp else 6.dp,
+        ),
         verticalAlignment = Alignment.Bottom
     ) {
         Box(
-            Modifier.size(40.dp).clickable(onClick = onAttach),
+            Modifier.size(buttonSize).clickable(onClick = onAttach),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Default.Add,
                 contentDescription = "Attach",
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(26.dp),
+                modifier = Modifier.size(if (compact) 20.dp else 26.dp),
             )
         }
-        Spacer(Modifier.size(4.dp))
+        Spacer(Modifier.size(if (compact) 3.dp else 4.dp))
         // Same pill as OutlinedTextField, built from its own parts so the inner padding is ours.
         val borderColor = composerBorderColor()
         val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -1810,13 +1865,12 @@ private fun Composer(
             focusedBorderColor = borderColor,
         )
         val fieldInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-        val fieldShape = RoundedCornerShape(22.dp)
+        val fieldShape = RoundedCornerShape(if (compact) 16.dp else 22.dp)
         androidx.compose.foundation.text.BasicTextField(
             value = draft,
             onValueChange = onDraftChange,
-            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-            textStyle = MaterialTheme.typography.bodyLarge
-                .copy(color = MaterialTheme.colorScheme.onSurface),
+            modifier = Modifier.weight(1f).heightIn(min = buttonSize),
+            textStyle = composerTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
             // Past four lines the field scrolls inside itself; if the keyboard leaves less room
             // than that, it scrolls sooner, keeping the line you're typing on in view.
@@ -1837,11 +1891,16 @@ private fun Composer(
                                 Protocol.SMS -> "Text Message · SMS"
                                 else -> sendProtocol.displayName
                             },
+                            style = composerTextStyle,
                             color = MaterialTheme.colorScheme.outline
                         )
                     },
                     colors = fieldColors,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    contentPadding = if (compact) {
+                        PaddingValues(horizontal = 11.dp, vertical = 6.dp)
+                    } else {
+                        PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    },
                     container = {
                         OutlinedTextFieldDefaults.ContainerBox(
                             enabled = true,
@@ -1854,20 +1913,25 @@ private fun Composer(
                 )
             },
         )
-        Spacer(Modifier.size(8.dp))
+        Spacer(Modifier.size(if (compact) 6.dp else 8.dp))
         // Send button when there's text; otherwise a grey mic button to record a voice note.
         if (draft.isNotBlank()) {
             Box(
-                Modifier.size(40.dp)
+                Modifier.size(buttonSize)
                     .background(MaterialTheme.colorScheme.primary, CircleShape)
                     .clickable(onClick = onSend),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Default.ArrowUpward, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(22.dp))
+                Icon(
+                    Icons.Default.ArrowUpward,
+                    contentDescription = "Send",
+                    tint = Color.White,
+                    modifier = Modifier.size(if (compact) 18.dp else 22.dp),
+                )
             }
         } else {
             Box(
-                Modifier.size(40.dp)
+                Modifier.size(buttonSize)
                     .background(MaterialTheme.colorScheme.secondaryContainer, CircleShape)
                     .clickable {
                         if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -1882,7 +1946,7 @@ private fun Composer(
                     Icons.Default.Mic,
                     contentDescription = "Record voice",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp),
+                    modifier = Modifier.size(if (compact) 18.dp else 22.dp),
                 )
             }
         }

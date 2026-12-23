@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sidephone.aviary.RelayApp
+import com.sidephone.aviary.data.BackupSnapshot
 import com.sidephone.aviary.data.LocalBackup
 import com.sidephone.aviary.transport.BatteryOptimization
 import com.sidephone.aviary.transport.MessageTransport
@@ -69,6 +70,7 @@ private sealed interface BackupDialogState {
     data object Idle : BackupDialogState
     data class Export(val uri: Uri) : BackupDialogState
     data class Import(val uri: Uri) : BackupDialogState
+    data class ConfirmRestore(val snapshot: BackupSnapshot) : BackupDialogState
 }
 
 @Composable
@@ -295,18 +297,54 @@ fun AccountsScreen(
                             val bytes = context.contentResolver.openInputStream(dialog.uri)?.use {
                                 it.readBytes()
                             } ?: error("Couldn't read backup file")
-                            val snapshot = LocalBackup.decrypt(bytes, chars)
-                            app.repository.restoreBackupSnapshot(snapshot)
-                            snapshot.conversations.size to snapshot.messages.size
+                            LocalBackup.decrypt(bytes, chars)
                         }
                     }
                     Arrays.fill(chars, '\u0000')
                     backupBusy = false
-                    result.onSuccess { (c, m) ->
-                        snackbar.showSnackbar("Restored $c conversations, $m messages")
+                    result.onSuccess { snapshot ->
+                        backupDialog = BackupDialogState.ConfirmRestore(snapshot)
                     }.onFailure { e ->
                         snackbar.showSnackbar(e.message ?: "Restore failed")
                     }
+                }
+            },
+        )
+        is BackupDialogState.ConfirmRestore -> AlertDialog(
+            onDismissRequest = { backupDialog = BackupDialogState.Idle },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("Replace messages?", fontWeight = FontWeight.SemiBold) },
+            text = { Text("This replaces the messages on this phone with the backup.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val snapshot = dialog.snapshot
+                    backupDialog = BackupDialogState.Idle
+                    scope.launch {
+                        backupBusy = true
+                        val result = runCatching {
+                            withContext(Dispatchers.IO) {
+                                app.repository.restoreBackupSnapshot(snapshot)
+                                snapshot.conversations.size to snapshot.messages.size
+                            }
+                        }
+                        backupBusy = false
+                        result.onSuccess { (c, m) ->
+                            snackbar.showSnackbar("Restored $c conversations, $m messages")
+                        }.onFailure { e ->
+                            snackbar.showSnackbar(e.message ?: "Restore failed")
+                        }
+                    }
+                }) {
+                    Text(
+                        "Replace",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { backupDialog = BackupDialogState.Idle }) {
+                    Text("Cancel")
                 }
             },
         )

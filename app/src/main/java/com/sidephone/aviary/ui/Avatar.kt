@@ -18,6 +18,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import androidx.compose.runtime.remember
 import com.sidephone.aviary.data.ConversationEntity
@@ -59,7 +61,14 @@ fun ConversationAvatar(convo: ConversationEntity, size: Dp, avatarPath: String? 
             else -> Text(
                 convo.displayTitle.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?",
                 color = Color.White, fontWeight = FontWeight.Medium,
-                style = MaterialTheme.typography.titleMedium,
+                style = if (size <= 32.dp) {
+                    MaterialTheme.typography.titleMedium.copy(
+                        fontSize = (size.value * 0.42f).sp,
+                        lineHeight = (size.value * 0.50f).sp,
+                    )
+                } else {
+                    MaterialTheme.typography.titleMedium
+                },
             )
         }
     }

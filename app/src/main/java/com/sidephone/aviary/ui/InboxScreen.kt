@@ -92,6 +92,7 @@ fun InboxScreen(
     var searchOpen by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<ConversationEntity?>(null) }
+    val compact = isCompactWidth()
     val scope = rememberCoroutineScope()
 
     val onMove = remember(scope, app) {
@@ -131,41 +132,51 @@ fun InboxScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .height(50.dp)
-                            .padding(start = 16.dp, end = 4.dp),
+                            .height(if (compact) 38.dp else 50.dp)
+                            .padding(start = if (compact) 12.dp else 16.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             "Messages",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 25.sp,
+                            fontSize = if (compact) 21.sp else 25.sp,
                             letterSpacing = (-0.3).sp,
                             color = MaterialTheme.colorScheme.onBackground,
                             maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.weight(1f),
                         )
-                        IconButton(onClick = onNewMessage, modifier = Modifier.size(40.dp)) {
+                        IconButton(
+                            onClick = onNewMessage,
+                            modifier = Modifier.size(if (compact) 32.dp else 40.dp),
+                        ) {
                             Icon(
                                 Icons.Outlined.Edit,
                                 contentDescription = "New message",
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp),
+                                modifier = Modifier.size(if (compact) 18.dp else 22.dp),
                             )
                         }
-                        IconButton(onClick = { searchOpen = true }, modifier = Modifier.size(40.dp)) {
+                        IconButton(
+                            onClick = { searchOpen = true },
+                            modifier = Modifier.size(if (compact) 32.dp else 40.dp),
+                        ) {
                             Icon(
                                 Icons.Default.Search,
                                 contentDescription = "Search",
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(23.dp),
+                                modifier = Modifier.size(if (compact) 19.dp else 23.dp),
                             )
                         }
-                        IconButton(onClick = onOpenAccounts, modifier = Modifier.size(40.dp)) {
+                        IconButton(
+                            onClick = onOpenAccounts,
+                            modifier = Modifier.size(if (compact) 32.dp else 40.dp),
+                        ) {
                             Icon(
                                 Icons.Outlined.Settings,
                                 contentDescription = "Accounts",
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp),
+                                modifier = Modifier.size(if (compact) 18.dp else 22.dp),
                             )
                         }
                     }
@@ -175,8 +186,8 @@ fun InboxScreen(
                         onSelect = { tab = if (it == 0) InboxCategory.PRIMARY else InboxCategory.SECONDARY },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                            .padding(bottom = 6.dp),
+                            .padding(horizontal = if (compact) 9.dp else 12.dp)
+                            .padding(bottom = if (compact) 4.dp else 6.dp),
                     )
                 }
             }
@@ -282,8 +293,9 @@ fun InboxScreen(
                             onToggleArchive = onToggleArchive,
                             onToggleBlock = onToggleBlock,
                             onRequestDelete = { pendingDelete = convo },
+                            compact = compact,
                         )
-                        HairlineDivider(Modifier.padding(start = 73.dp))
+                        HairlineDivider(Modifier.padding(start = if (compact) 55.dp else 73.dp))
                     }
                 }
                 if (!searching && archivedConversations.isNotEmpty()) {
@@ -330,6 +342,7 @@ fun ArchivedScreen(
 ) {
     val archived by app.repository.archivedConversations().collectAsState(initial = emptyList())
     var pendingDelete by remember { mutableStateOf<ConversationEntity?>(null) }
+    val compact = isCompactWidth()
     val scope = rememberCoroutineScope()
 
     val onMove = remember(scope, app) {
@@ -397,8 +410,9 @@ fun ArchivedScreen(
                         onToggleArchive = onToggleArchive,
                         onToggleBlock = onToggleBlock,
                         onRequestDelete = { pendingDelete = convo },
+                        compact = compact,
                     )
-                    HairlineDivider(Modifier.padding(start = 73.dp))
+                    HairlineDivider(Modifier.padding(start = if (compact) 55.dp else 73.dp))
                 }
             }
         }
@@ -496,28 +510,38 @@ private fun ConversationRow(
     onToggleArchive: (ConversationEntity) -> Unit,
     onToggleBlock: (ConversationEntity) -> Unit,
     onRequestDelete: () -> Unit,
+    compact: Boolean = false,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val previewColor = if (convo.unreadCount > 0) MaterialTheme.colorScheme.onSurfaceVariant
     else MaterialTheme.colorScheme.outline
+    val statusIconSize = if (compact) 9.dp else 12.dp
+    val statusIconSpacer = if (compact) 3.dp else 4.dp
+    val previewFontSize = if (compact) 10.5.sp else 14.sp
+    val previewLineHeight = if (compact) 13.5.sp else 18.sp
     Box {
         Row(
             Modifier
                 .fillMaxWidth()
                 .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
-                .padding(start = 4.dp, end = 12.dp, top = 7.dp, bottom = 7.dp),
+                .padding(
+                    start = if (compact) 3.dp else 4.dp,
+                    end = if (compact) 9.dp else 12.dp,
+                    top = if (compact) 4.5.dp else 7.dp,
+                    bottom = if (compact) 4.5.dp else 7.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.width(18.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.width(if (compact) 13.dp else 18.dp), contentAlignment = Alignment.Center) {
                 if (convo.unreadCount > 0) {
                     Box(
-                        Modifier.size(8.dp)
+                        Modifier.size(if (compact) 6.dp else 8.dp)
                             .background(MaterialTheme.colorScheme.primary, CircleShape)
                     )
                 }
             }
-            ConversationAvatar(convo, 42.dp, avatarPath)
-            Spacer(Modifier.width(9.dp))
+            ConversationAvatar(convo, if (compact) 32.dp else 42.dp, avatarPath)
+            Spacer(Modifier.width(if (compact) 7.dp else 9.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Row(
@@ -526,47 +550,47 @@ private fun ConversationRow(
                     ) {
                         Text(
                             convo.displayTitle,
-                            fontSize = 16.sp,
-                            lineHeight = 20.sp,
+                            fontSize = if (compact) 12.sp else 16.sp,
+                            lineHeight = if (compact) 15.sp else 20.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onBackground,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        Spacer(Modifier.width(5.dp))
-                        Box(Modifier.size(7.dp).background(protocol.color, CircleShape))
+                        Spacer(Modifier.width(if (compact) 4.dp else 5.dp))
+                        Box(Modifier.size(if (compact) 5.5.dp else 7.dp).background(protocol.color, CircleShape))
                         if (convo.pinned && !convo.archived) {
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(statusIconSpacer))
                             Icon(
                                 Icons.Filled.PushPin,
                                 contentDescription = "Pinned",
                                 tint = MaterialTheme.colorScheme.outline,
-                                modifier = Modifier.size(12.dp),
+                                modifier = Modifier.size(statusIconSize),
                             )
                         }
                         if (convo.blocked) {
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(statusIconSpacer))
                             Icon(
                                 Icons.Filled.Block,
                                 contentDescription = "Blocked",
                                 tint = MaterialTheme.colorScheme.outline,
-                                modifier = Modifier.size(12.dp),
+                                modifier = Modifier.size(statusIconSize),
                             )
                         } else if (convo.muted) {
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(statusIconSpacer))
                             Icon(
                                 Icons.Filled.NotificationsOff,
                                 contentDescription = "Muted",
                                 tint = MaterialTheme.colorScheme.outline,
-                                modifier = Modifier.size(12.dp),
+                                modifier = Modifier.size(statusIconSize),
                             )
                         }
                     }
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(if (compact) 4.dp else 6.dp))
                     Text(
                         formatInboxTime(convo.lastMessageAt),
-                        fontSize = 12.sp,
+                        fontSize = if (compact) 9.sp else 12.sp,
                         color = MaterialTheme.colorScheme.outline,
                         maxLines = 1,
                     )
@@ -587,8 +611,8 @@ private fun ConversationRow(
                             append(" ")
                             append(draftBody)
                         },
-                        fontSize = 14.sp,
-                        lineHeight = 18.sp,
+                        fontSize = previewFontSize,
+                        lineHeight = previewLineHeight,
                         color = MaterialTheme.colorScheme.outline,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -596,8 +620,8 @@ private fun ConversationRow(
                 } else {
                     Text(
                         (matchedSnippet ?: convo.lastPreview).replace('\n', ' '),
-                        fontSize = 14.sp,
-                        lineHeight = 18.sp,
+                        fontSize = previewFontSize,
+                        lineHeight = previewLineHeight,
                         color = previewColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
