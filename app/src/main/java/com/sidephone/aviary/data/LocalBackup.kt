@@ -4,6 +4,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.Arrays
@@ -16,23 +20,37 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
+data class BackupAttachment(
+    val path: String,
+    val bytes: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is BackupAttachment && path == other.path && bytes.contentEquals(other.bytes)
+
+    override fun hashCode(): Int = 31 * path.hashCode() + bytes.contentHashCode()
+}
+
 data class BackupSnapshot(
     val conversations: List<ConversationEntity>,
     val messages: List<MessageEntity>,
     val linkPreviews: List<LinkPreviewEntity>,
+    val attachments: List<BackupAttachment> = emptyList(),
 )
 
 /**
- * Passphrase-protected encrypted backup of the local Room store.
+ * Passphrase-protected encrypted backup of the local Room store and attachment files.
  *
  * Wire format:
- *   [4B magic "RLBK"][1B version=1][16B salt][12B iv][4B iterations BE][AES-256-GCM(gzip(json))]
+ *   [4B magic "RLBK"][1B version][16B salt][12B iv][4B iterations BE][AES-256-GCM(payload)]
+ * Version 1 payload: gzip(json).
+ * Version 2 payload: [4B jsonGzipLen][gzip(json)][4B attachmentCount]([4B pathLen][pathUtf8][4B bytesLen][bytes])*.
  * The 37-byte header is authenticated as GCM AAD. Neither the passphrase nor the derived key is
  * ever written outside memory, and the derived key bytes are wiped in finally.
  */
 object LocalBackup {
     private val MAGIC = byteArrayOf('R'.code.toByte(), 'L'.code.toByte(), 'B'.code.toByte(), 'K'.code.toByte())
-    private const val VERSION: Byte = 1
+    private const val VERSION_1: Byte = 1
+    private const val VERSION_2: Byte = 2
     private const val SALT_LEN = 16
     private const val IV_LEN = 12
     private const val HEADER_LEN = 4 + 1 + SALT_LEN + IV_LEN + 4
@@ -41,6 +59,44 @@ object LocalBackup {
     const val DEFAULT_ITERATIONS = 210_000
     private const val MIN_ITERATIONS = 10_000
     private const val MAX_ITERATIONS = 2_000_000
+
+    /** Read existing attachment files referenced by [snapshot] into [BackupSnapshot.attachments].
+     *  Missing or unreadable files are skipped so their messages are still backed up. */
+    fun packAttachments(snapshot: BackupSnapshot): BackupSnapshot {
+        val seen = LinkedHashSet<String>()
+        val packed = ArrayList<BackupAttachment>()
+        for (m in snapshot.messages) {
+            val path = m.mediaPath ?: continue
+            if (!seen.add(path)) continue
+            val file = File(path)
+            if (!file.isFile) continue
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
+            packed += BackupAttachment(path = path, bytes = bytes)
+        }
+        return snapshot.copy(attachments = packed)
+    }
+
+    /** Write backup attachment bytes into [mediaStore] and rewrite message mediaPath references
+     *  to the newly written files. */
+    fun restoreAttachments(snapshot: BackupSnapshot, mediaStore: MediaStore): BackupSnapshot {
+        val byPath = snapshot.attachments.associateBy { it.path }
+        val restoredPaths = HashMap<Pair<String, String?>, String>()
+        val rewritten = snapshot.messages.map { m ->
+            val oldPath = m.mediaPath ?: return@map m
+            val att = byPath[oldPath]
+            if (att != null) {
+                val newPath = restoredPaths.getOrPut(oldPath to m.mediaType) {
+                    mediaStore.save(att.bytes, m.mediaType)
+                }
+                m.copy(mediaPath = newPath)
+            } else if (File(oldPath).isFile) {
+                m
+            } else {
+                m.copy(mediaPath = null)
+            }
+        }
+        return snapshot.copy(messages = rewritten, attachments = emptyList())
+    }
 
     fun encrypt(
         snapshot: BackupSnapshot,
@@ -54,7 +110,7 @@ object LocalBackup {
         val iv = ByteArray(IV_LEN).also { rng.nextBytes(it) }
         val header = ByteBuffer.allocate(HEADER_LEN)
             .put(MAGIC)
-            .put(VERSION)
+            .put(VERSION_2)
             .put(salt)
             .put(iv)
             .putInt(iterations)
@@ -62,7 +118,7 @@ object LocalBackup {
 
         val keyBytes = deriveKey(passphrase, salt, iterations)
         try {
-            val plain = gzip(encodeJson(snapshot).toByteArray(Charsets.UTF_8))
+            val plain = encodePayloadV2(snapshot)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(TAG_BITS, iv))
             cipher.updateAAD(header)
@@ -83,7 +139,7 @@ object LocalBackup {
         val magic = ByteArray(4).also { buf.get(it) }
         require(magic.contentEquals(MAGIC)) { "Not a valid Relay backup" }
         val version = buf.get()
-        require(version == VERSION) { "Unsupported backup version $version" }
+        require(version == VERSION_1 || version == VERSION_2) { "Unsupported backup version $version" }
         val salt = ByteArray(SALT_LEN).also { buf.get(it) }
         val iv = ByteArray(IV_LEN).also { buf.get(it) }
         val iterations = buf.int
@@ -101,10 +157,59 @@ object LocalBackup {
             } catch (_: AEADBadTagException) {
                 throw IllegalArgumentException("Wrong passphrase or damaged backup")
             }
-            return decodeJson(gunzip(plain).toString(Charsets.UTF_8))
+            return when (version) {
+                VERSION_1 -> decodeJson(gunzip(plain).toString(Charsets.UTF_8))
+                else -> decodePayloadV2(plain)
+            }
         } finally {
             Arrays.fill(keyBytes, 0.toByte())
         }
+    }
+
+    private fun encodePayloadV2(snapshot: BackupSnapshot): ByteArray {
+        val jsonGzip = gzip(encodeJson(snapshot).toByteArray(Charsets.UTF_8))
+        val out = ByteArrayOutputStream()
+        DataOutputStream(out).use { dos ->
+            dos.writeInt(jsonGzip.size)
+            dos.write(jsonGzip)
+            dos.writeInt(snapshot.attachments.size)
+            for (att in snapshot.attachments) {
+                val pathBytes = att.path.toByteArray(Charsets.UTF_8)
+                dos.writeInt(pathBytes.size)
+                dos.write(pathBytes)
+                dos.writeInt(att.bytes.size)
+                dos.write(att.bytes)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodePayloadV2(plain: ByteArray): BackupSnapshot {
+        val dis = DataInputStream(ByteArrayInputStream(plain))
+        fun readChunk(): ByteArray {
+            val len = try {
+                dis.readInt()
+            } catch (_: EOFException) {
+                throw IllegalArgumentException("Damaged backup payload")
+            }
+            require(len >= 0 && len <= dis.available()) { "Damaged backup payload" }
+            return ByteArray(len).also { dis.readFully(it) }
+        }
+        val jsonGzip = readChunk()
+        val base = decodeJson(gunzip(jsonGzip).toString(Charsets.UTF_8))
+        val count = try {
+            dis.readInt()
+        } catch (_: EOFException) {
+            throw IllegalArgumentException("Damaged backup payload")
+        }
+        require(count >= 0) { "Damaged backup payload" }
+        val attachments = ArrayList<BackupAttachment>(count)
+        for (i in 0 until count) {
+            val path = readChunk().toString(Charsets.UTF_8)
+            val bytes = readChunk()
+            attachments += BackupAttachment(path = path, bytes = bytes)
+        }
+        return base.copy(attachments = attachments)
     }
 
     private fun deriveKey(passphrase: CharArray, salt: ByteArray, iterations: Int): ByteArray {

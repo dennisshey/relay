@@ -240,7 +240,8 @@ class SignalTransport(
                 status = MessageStatus.PENDING,
                 replyToExternalId = replyTo?.externalId,
                 replyToPreview = replyTo?.let { it.body.ifBlank { null } },
-            )
+            ),
+            expectedConversation = conversation,
         )
         return withContext(Dispatchers.IO) {
             val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))
@@ -344,7 +345,7 @@ class SignalTransport(
         if (!account.isRegistered || conversation.externalId.startsWith("group:")) return
         withContext(Dispatchers.IO) {
             val extId = repo.latestIncomingExternalId(conversation.id) ?: return@withContext
-            val targetTs = extId.substringAfter(":").toLongOrNull() ?: return@withContext
+            val targetTs = extId.substringAfter(":").substringBefore("#").toLongOrNull() ?: return@withContext
             runCatching {
                 SignalSender(store, account, SignalTrust.okHttpClient(context))
                     .sendReadReceipt(conversation.externalId, listOf(targetTs), System.currentTimeMillis())
@@ -384,7 +385,8 @@ class SignalTransport(
                 conversationId = conversation.id, transportId = ID, externalId = externalId,
                 sender = "me", body = caption, timestamp = ts, outgoing = true,
                 status = MessageStatus.PENDING, mediaPath = localPath, mediaType = contentType,
-            )
+            ),
+            expectedConversation = conversation,
         )
         return withContext(Dispatchers.IO) {
             val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))
@@ -466,7 +468,7 @@ class SignalTransport(
     ): Result<Unit> {
         if (!account.isRegistered) return Result.failure(IllegalStateException("Link Signal first"))
         val externalId = message.externalId ?: "out:${message.timestamp}"
-        val ts = externalId.substringAfter("out:").toLongOrNull() ?: message.timestamp
+        val ts = externalId.substringAfter("out:").substringBefore("#").toLongOrNull() ?: message.timestamp
         repo.setMessageStatus(message.id, MessageStatus.PENDING)
         return withContext(Dispatchers.IO) {
             val sender = SignalSender(store, account, SignalTrust.okHttpClient(context))

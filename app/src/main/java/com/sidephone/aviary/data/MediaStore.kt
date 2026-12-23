@@ -9,9 +9,13 @@ import java.security.MessageDigest
  * (SHA-256 of the bytes) so identical media is stored once. Lives in the app's
  * private storage; decrypted media never leaves the device.
  */
-class MediaStore(context: Context) {
+class MediaStore internal constructor(private val dir: File) {
 
-    private val dir = File(context.filesDir, "media").apply { mkdirs() }
+    constructor(context: Context) : this(File(context.filesDir, "media"))
+
+    init {
+        dir.mkdirs()
+    }
 
     /** Save decrypted bytes and return the absolute file path. */
     fun save(bytes: ByteArray, contentType: String?): String {

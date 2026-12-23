@@ -1,9 +1,18 @@
 package com.sidephone.aviary.data
 
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class LocalBackupTest {
 
@@ -134,6 +143,136 @@ class LocalBackupTest {
     fun invalidHeaderIsRejected() {
         assertThrows(IllegalArgumentException::class.java) {
             LocalBackup.decrypt("not a backup at all".toByteArray(), "pass".toCharArray())
+        }
+    }
+
+    @Test
+    fun roundTripRestoresAttachmentBytesIntoNewMediaStore() = runBlocking {
+        val sourceDir = Files.createTempDirectory("relay-src-media").toFile()
+        val destDir = Files.createTempDirectory("relay-dst-media").toFile()
+        try {
+            val sourceMedia = MediaStore(sourceDir)
+            val destMedia = MediaStore(destDir)
+            val photoBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1, 2, 3, 4, 5)
+            val audioBytes = "OggS-test-voice-note".toByteArray()
+            val photoPath = sourceMedia.save(photoBytes, "image/jpeg")
+            val audioPath = sourceMedia.save(audioBytes, "audio/ogg")
+
+            val sourceRepo = InMemoryStore().repository()
+            val convo = sourceRepo.upsertConversation(
+                transportId = "signal",
+                externalId = "aci-maya",
+                address = "+13145550101",
+                title = "Maya",
+                category = InboxCategory.PRIMARY,
+            )
+            sourceRepo.recordMessage(
+                MessageEntity(
+                    conversationId = convo.id,
+                    transportId = "signal",
+                    externalId = "aci-maya:1000",
+                    sender = "aci-maya",
+                    body = "Sunset photo",
+                    timestamp = 1_000L,
+                    outgoing = false,
+                    status = MessageStatus.RECEIVED,
+                    mediaPath = photoPath,
+                    mediaType = "image/jpeg",
+                ),
+                expectedConversation = convo,
+            )
+            sourceRepo.recordMessage(
+                MessageEntity(
+                    conversationId = convo.id,
+                    transportId = "signal",
+                    externalId = "aci-maya:2000",
+                    sender = "aci-maya",
+                    body = "",
+                    timestamp = 2_000L,
+                    outgoing = false,
+                    status = MessageStatus.RECEIVED,
+                    mediaPath = audioPath,
+                    mediaType = "audio/ogg",
+                ),
+                expectedConversation = convo,
+            )
+
+            val exported = sourceRepo.exportBackupSnapshot()
+            assertEquals(2, exported.attachments.size)
+            val blob = LocalBackup.encrypt(exported, "backup-passphrase".toCharArray(), iterations = 10_000)
+
+            // Simulate reinstall / restore on another phone where the original media files are gone.
+            sourceDir.deleteRecursively()
+            assertFalse(File(photoPath).exists())
+            assertFalse(File(audioPath).exists())
+
+            val decrypted = LocalBackup.decrypt(blob, "backup-passphrase".toCharArray())
+            val destRepo = InMemoryStore().repository()
+            destRepo.restoreBackupSnapshot(decrypted, destMedia)
+
+            val restoredMsgs = destRepo.messages(convo.id).first()
+            assertEquals(2, restoredMsgs.size)
+
+            val restoredPhotoPath = restoredMsgs[0].mediaPath
+            val restoredAudioPath = restoredMsgs[1].mediaPath
+            assertNotNull(restoredPhotoPath)
+            assertNotNull(restoredAudioPath)
+            assertNotEquals(photoPath, restoredPhotoPath)
+            assertNotEquals(audioPath, restoredAudioPath)
+            assertTrue(File(restoredPhotoPath!!).canonicalPath.startsWith(destDir.canonicalPath))
+            assertTrue(File(restoredAudioPath!!).canonicalPath.startsWith(destDir.canonicalPath))
+            assertArrayEquals(photoBytes, File(restoredPhotoPath).readBytes())
+            assertArrayEquals(audioBytes, File(restoredAudioPath).readBytes())
+        } finally {
+            sourceDir.deleteRecursively()
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun missingAttachmentFileAtBackupTimeStillBacksUpMessage() = runBlocking {
+        val destDir = Files.createTempDirectory("relay-dst-missing").toFile()
+        try {
+            val destMedia = MediaStore(destDir)
+            val sourceRepo = InMemoryStore().repository()
+            val convo = sourceRepo.upsertConversation(
+                transportId = "sms",
+                externalId = "thread-9",
+                address = "+13145550109",
+                title = "Alex",
+                category = InboxCategory.PRIMARY,
+            )
+            sourceRepo.recordMessage(
+                MessageEntity(
+                    conversationId = convo.id,
+                    transportId = "sms",
+                    externalId = "mms:77",
+                    sender = "+13145550109",
+                    body = "Still keep this text",
+                    timestamp = 5_000L,
+                    outgoing = false,
+                    status = MessageStatus.RECEIVED,
+                    mediaPath = File(destDir, "does-not-exist.jpg").absolutePath,
+                    mediaType = "image/jpeg",
+                ),
+                expectedConversation = convo,
+            )
+
+            val exported = sourceRepo.exportBackupSnapshot()
+            assertTrue(exported.attachments.isEmpty())
+            assertEquals(1, exported.messages.size)
+
+            val blob = LocalBackup.encrypt(exported, "secret".toCharArray(), iterations = 10_000)
+            val decrypted = LocalBackup.decrypt(blob, "secret".toCharArray())
+            val destRepo = InMemoryStore().repository()
+            destRepo.restoreBackupSnapshot(decrypted, destMedia)
+
+            val restoredMsgs = destRepo.messages(convo.id).first()
+            assertEquals(1, restoredMsgs.size)
+            assertEquals("Still keep this text", restoredMsgs[0].body)
+            assertNull(restoredMsgs[0].mediaPath)
+        } finally {
+            destDir.deleteRecursively()
         }
     }
 }

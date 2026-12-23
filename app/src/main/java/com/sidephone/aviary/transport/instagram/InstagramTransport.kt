@@ -401,7 +401,8 @@ class InstagramTransport(
                 status = if (fromMe) MessageStatus.SENT else MessageStatus.RECEIVED,
                 mediaPath = mediaPath, mediaType = mediaType, mediaUrl = mediaUrl,
                 replyToExternalId = replyToExternalId, replyToPreview = replyToPreview,
-            )
+            ),
+            expectedConversation = convo,
         )
         if (rowId > 0 && !fromMe) {
             val senderName = if (isGroup) contactNames.get(sender) ?: sender else convo.title
@@ -600,7 +601,8 @@ class InstagramTransport(
                 outgoing = true, status = MessageStatus.PENDING,
                 replyToExternalId = replyTo?.externalId,
                 replyToPreview = replyTo?.body?.ifBlank { null }?.take(90),
-            )
+            ),
+            expectedConversation = conversation,
         )
         // A brand-new conversation (started from the compose screen) has no thread yet — its
         // externalId is a "user:<pk>" marker. The first send creates the thread via recipient_users;
@@ -677,7 +679,8 @@ class InstagramTransport(
                 sender = "me", body = caption, timestamp = System.currentTimeMillis(),
                 outgoing = true, status = MessageStatus.PENDING,
                 mediaPath = localPath, mediaType = mime,
-            )
+            ),
+            expectedConversation = conversation,
         )
         val itemId = api.sendPhoto(conversation.externalId, toJpeg(media))
         repo.setSentResult(rowId, itemId, if (itemId != null) MessageStatus.SENT else MessageStatus.FAILED)

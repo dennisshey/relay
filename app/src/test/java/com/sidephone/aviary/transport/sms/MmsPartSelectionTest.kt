@@ -1,9 +1,16 @@
 package com.sidephone.aviary.transport.sms
 
+import com.sidephone.aviary.data.InMemoryStore
+import com.sidephone.aviary.data.InboxCategory
+import com.sidephone.aviary.data.MessageEntity
+import com.sidephone.aviary.data.MessageStatus
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class MmsPartSelectionTest {
 
@@ -74,5 +81,89 @@ class MmsPartSelectionTest {
         tracker.reset(20L)
         assertEquals(SmsSentOutcome.PENDING, tracker.onSent(20L, 0, 2, ok = true))
         assertEquals(SmsSentOutcome.ALL_SENT, tracker.onSent(20L, 1, 2, ok = true))
+    }
+
+    @Test
+    fun multipartSmsTrackerPersistsAcrossProcessRestartAndRespectsStatusOrder() = runBlocking {
+        val dir = Files.createTempDirectory("relay-sms-parts").toFile()
+        val stateFile = File(dir, "sms_parts.json")
+        try {
+            val repo = InMemoryStore().repository()
+            val convo = repo.upsertConversation(
+                transportId = SmsTransport.ID,
+                externalId = "thread-1",
+                address = "+13145550101",
+                title = "Maya",
+                category = InboxCategory.PRIMARY,
+            )
+            val rowId = repo.recordMessage(
+                MessageEntity(
+                    conversationId = convo.id,
+                    transportId = SmsTransport.ID,
+                    externalId = null,
+                    sender = "me",
+                    body = "A very long multipart message",
+                    timestamp = 1_000L,
+                    outgoing = true,
+                    status = MessageStatus.PENDING,
+                ),
+                expectedConversation = convo,
+            )
+
+            // Process 1: part 0 of 3 succeeds -> row stays PENDING.
+            val process1 = SmsPartTracker(stateFile)
+            val out0 = process1.onSent(rowId, part = 0, total = 3, ok = true)
+            assertEquals(SmsSentOutcome.PENDING, out0)
+            applySmsSentStatus(repo, rowId, out0)
+            assertEquals(MessageStatus.PENDING, repo.message(rowId)?.status)
+
+            // Process dies and restarts: new SmsPartTracker reads persisted state from disk.
+            val process2 = SmsPartTracker(stateFile)
+            val out1 = process2.onSent(rowId, part = 1, total = 3, ok = true)
+            assertEquals(SmsSentOutcome.PENDING, out1)
+            applySmsSentStatus(repo, rowId, out1)
+            assertEquals(MessageStatus.PENDING, repo.message(rowId)?.status)
+
+            // Another restart before final part arrives.
+            val process3 = SmsPartTracker(stateFile)
+            val out2 = process3.onSent(rowId, part = 2, total = 3, ok = true)
+            assertEquals(SmsSentOutcome.ALL_SENT, out2)
+            applySmsSentStatus(repo, rowId, out2) { "sms-ext-42" }
+            assertEquals(MessageStatus.SENT, repo.message(rowId)?.status)
+            assertEquals("sms-ext-42", repo.message(rowId)?.externalId)
+
+            // Delivery callbacks split across a restart advance SENT -> DELIVERED only when all arrive.
+            assertFalse(process3.onDelivered(rowId, part = 0, total = 3, ok = true))
+            assertFalse(process3.onDelivered(rowId, part = 1, total = 3, ok = true))
+            val process4 = SmsPartTracker(stateFile)
+            assertTrue(process4.onDelivered(rowId, part = 2, total = 3, ok = true))
+            applySmsDeliveredStatus(repo, rowId)
+            assertEquals(MessageStatus.DELIVERED, repo.message(rowId)?.status)
+
+            // Late sent/failed callbacks never downgrade DELIVERED or READ.
+            applySmsSentStatus(repo, rowId, SmsSentOutcome.ALL_SENT) { "sms-ext-99" }
+            assertEquals(MessageStatus.DELIVERED, repo.message(rowId)?.status)
+            applySmsSentStatus(repo, rowId, SmsSentOutcome.FAILED)
+            assertEquals(MessageStatus.DELIVERED, repo.message(rowId)?.status)
+
+            repo.setMessageStatus(rowId, MessageStatus.READ)
+            applySmsSentStatus(repo, rowId, SmsSentOutcome.ALL_SENT)
+            applySmsSentStatus(repo, rowId, SmsSentOutcome.FAILED)
+            applySmsDeliveredStatus(repo, rowId)
+            assertEquals(MessageStatus.READ, repo.message(rowId)?.status)
+
+            // A part failure persisted before restart prevents ALL_SENT after restart until reset.
+            val failedRow = 99L
+            val beforeCrash = SmsPartTracker(stateFile)
+            assertEquals(SmsSentOutcome.FAILED, beforeCrash.onSent(failedRow, part = 0, total = 2, ok = false))
+            val afterCrash = SmsPartTracker(stateFile)
+            assertEquals(SmsSentOutcome.PENDING, afterCrash.onSent(failedRow, part = 1, total = 2, ok = true))
+            afterCrash.reset(failedRow)
+            val afterResetRestart = SmsPartTracker(stateFile)
+            assertEquals(SmsSentOutcome.PENDING, afterResetRestart.onSent(failedRow, part = 0, total = 2, ok = true))
+            assertEquals(SmsSentOutcome.ALL_SENT, afterResetRestart.onSent(failedRow, part = 1, total = 2, ok = true))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

@@ -754,40 +754,26 @@ class SignalReceiver(
             category = InboxCategory.PRIMARY,
         )
         val status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED
-        val first = attachments.firstOrNull()
-        val rowId = repo.recordMessage(
-            MessageEntity(
-                conversationId = convo.id,
-                transportId = SignalTransport.ID,
-                externalId = signalAttachmentExternalId(messageExternalId, 0),
-                sender = messageSender,
-                body = text,
-                timestamp = ts,
-                outgoing = outgoing,
-                status = status,
-                mediaPath = first?.first,
-                mediaType = first?.second,
-                replyToExternalId = replyToExternalId,
-                replyToPreview = replyToPreview,
-            )
+        val rows = buildSignalAttachmentMessages(
+            conversationId = convo.id,
+            messageExternalId = messageExternalId,
+            messageSender = messageSender,
+            text = text,
+            timestamp = ts,
+            outgoing = outgoing,
+            status = status,
+            attachments = attachments,
+            replyToExternalId = replyToExternalId,
+            replyToPreview = replyToPreview,
         )
-        for (i in 1 until attachments.size) {
-            val (path, type) = attachments[i]
-            repo.recordMessage(
-                MessageEntity(
-                    conversationId = convo.id,
-                    transportId = SignalTransport.ID,
-                    externalId = signalAttachmentExternalId(messageExternalId, i),
-                    sender = messageSender,
-                    body = "",
-                    timestamp = ts + i,
-                    outgoing = outgoing,
-                    status = status,
-                    mediaPath = path,
-                    mediaType = type,
-                ),
-                countUnread = false,
+        var rowId = -1L
+        rows.forEachIndexed { i, msg ->
+            val inserted = repo.recordMessage(
+                msg,
+                countUnread = i == 0 && !outgoing,
+                expectedConversation = convo,
             )
+            if (i == 0) rowId = inserted
         }
         // Notify for genuinely new incoming messages (not our own, not re-syncs).
         if (rowId > 0 && !outgoing) {
@@ -976,3 +962,52 @@ class SignalReceiver(
 /** Unique externalId per attachment in a multi-attachment Signal DataMessage. */
 internal fun signalAttachmentExternalId(baseExternalId: String, index: Int): String =
     if (index == 0) baseExternalId else "$baseExternalId#$index"
+
+/** Build one or more message rows for a Signal DataMessage. Every attachment row keeps the
+ *  original Signal [timestamp] so replies and reactions always address the true sent timestamp;
+ *  display order is preserved by insertion row id order (`ORDER BY timestamp ASC, id ASC`). */
+internal fun buildSignalAttachmentMessages(
+    conversationId: Long,
+    messageExternalId: String,
+    messageSender: String,
+    text: String,
+    timestamp: Long,
+    outgoing: Boolean,
+    status: MessageStatus,
+    attachments: List<Pair<String, String?>> = emptyList(),
+    replyToExternalId: String? = null,
+    replyToPreview: String? = null,
+): List<MessageEntity> {
+    val first = attachments.firstOrNull()
+    val rows = ArrayList<MessageEntity>(maxOf(1, attachments.size))
+    rows += MessageEntity(
+        conversationId = conversationId,
+        transportId = SignalTransport.ID,
+        externalId = signalAttachmentExternalId(messageExternalId, 0),
+        sender = messageSender,
+        body = text,
+        timestamp = timestamp,
+        outgoing = outgoing,
+        status = status,
+        mediaPath = first?.first,
+        mediaType = first?.second,
+        replyToExternalId = replyToExternalId,
+        replyToPreview = replyToPreview,
+    )
+    for (i in 1 until attachments.size) {
+        val (path, type) = attachments[i]
+        rows += MessageEntity(
+            conversationId = conversationId,
+            transportId = SignalTransport.ID,
+            externalId = signalAttachmentExternalId(messageExternalId, i),
+            sender = messageSender,
+            body = "",
+            timestamp = timestamp,
+            outgoing = outgoing,
+            status = status,
+            mediaPath = path,
+            mediaType = type,
+        )
+    }
+    return rows
+}

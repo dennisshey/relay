@@ -47,7 +47,7 @@ class SmsTransport(
     // Re-sync contact names/photos whenever the address book changes, so a number you just saved
     // stops showing as a bare number without needing an app restart.
     @Volatile private var contactsObserver: android.database.ContentObserver? = null
-    private val smsParts = SmsPartTracker()
+    private val smsParts = SmsPartTracker(File(context.filesDir, "sms_parts.json"))
 
     private val _status = MutableStateFlow<TransportStatus>(
         TransportStatus.NeedsSetup("Set Relay as the default SMS app")
@@ -128,6 +128,7 @@ class SmsTransport(
                             mediaType = part?.first,
                         ),
                         countUnread = false,
+                        expectedConversation = convo,
                     )
                 }
             }
@@ -267,6 +268,7 @@ class SmsTransport(
                         status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED,
                     ),
                     countUnread = false, // don't re-badge history on import
+                    expectedConversation = convo,
                 )
             }
         }
@@ -304,7 +306,8 @@ class SmsTransport(
                     timestamp = System.currentTimeMillis(),
                     outgoing = true,
                     status = MessageStatus.PENDING,
-                )
+                ),
+                expectedConversation = conversation,
             )
             // A group thread has no single SMS destination; group texts go as an MMS to everyone.
             if (conversation.externalId.startsWith("group:")) return@withContext runCatching {
@@ -365,7 +368,8 @@ class SmsTransport(
                 timestamp = System.currentTimeMillis(),
                 outgoing = false,
                 status = MessageStatus.RECEIVED,
-            )
+            ),
+            expectedConversation = convo,
         )
         if (rowId > 0) notifyIncoming(convo, body)
     }
@@ -388,7 +392,8 @@ class SmsTransport(
                     sender = "me", body = caption, timestamp = System.currentTimeMillis(),
                     outgoing = true, status = MessageStatus.PENDING,
                     mediaPath = localPath, mediaType = mime,
-                )
+                ),
+                expectedConversation = conversation,
             )
             try {
                 dispatchMms(conversation, rowId, media, mime, fileName ?: "image", caption)
@@ -455,35 +460,20 @@ class SmsTransport(
     /** Result of an outbound SMS part send: fail on any part error; mark SENT + persist to
      *  Telephony.Sms.Sent once all parts succeed (never downgrading DELIVERED/READ). */
     suspend fun onSmsSent(rowId: Long, part: Int, total: Int, ok: Boolean) {
-        when (smsParts.onSent(rowId, part, total, ok)) {
-            SmsSentOutcome.PENDING -> return
-            SmsSentOutcome.FAILED -> repo.upgradeFromPending(rowId, MessageStatus.FAILED)
-            SmsSentOutcome.ALL_SENT -> {
-                val msg = repo.message(rowId) ?: return
-                val extId = if (msg.externalId == null) {
-                    val convo = repo.getConversation(msg.conversationId)
-                    if (convo != null) withContext(Dispatchers.IO) {
-                        runCatching {
-                            // As the default SMS app we are responsible for writing our own sent messages.
-                            val values = ContentValues().apply {
-                                put(Telephony.Sms.ADDRESS, convo.address)
-                                put(Telephony.Sms.BODY, msg.body)
-                                put(Telephony.Sms.DATE, msg.timestamp)
-                                put(Telephony.Sms.READ, 1)
-                            }
-                            context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)?.lastPathSegment
-                        }.getOrNull()
-                    } else null
-                } else null
-                if (extId != null) {
-                    repo.inTransaction {
-                        val current = repo.message(rowId)?.status ?: return@inTransaction
-                        val next = if (current == MessageStatus.PENDING) MessageStatus.SENT else current
-                        repo.setSentResult(rowId, extId, next)
+        val outcome = smsParts.onSent(rowId, part, total, ok)
+        applySmsSentStatus(repo, rowId, outcome) { msg ->
+            val convo = repo.getConversation(msg.conversationId) ?: return@applySmsSentStatus null
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    // As the default SMS app we are responsible for writing our own sent messages.
+                    val values = ContentValues().apply {
+                        put(Telephony.Sms.ADDRESS, convo.address)
+                        put(Telephony.Sms.BODY, msg.body)
+                        put(Telephony.Sms.DATE, msg.timestamp)
+                        put(Telephony.Sms.READ, 1)
                     }
-                } else {
-                    repo.upgradeFromPending(rowId, MessageStatus.SENT)
-                }
+                    context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)?.lastPathSegment
+                }.getOrNull()
             }
         }
     }
@@ -492,12 +482,7 @@ class SmsTransport(
      *  (never downgrading READ). */
     suspend fun onSmsDelivered(rowId: Long, part: Int, total: Int, ok: Boolean) {
         if (!smsParts.onDelivered(rowId, part, total, ok)) return
-        repo.inTransaction {
-            val current = repo.message(rowId)?.status ?: return@inTransaction
-            if (current == MessageStatus.PENDING || current == MessageStatus.SENT || current == MessageStatus.FAILED) {
-                repo.setMessageStatus(rowId, MessageStatus.DELIVERED)
-            }
-        }
+        applySmsDeliveredStatus(repo, rowId)
     }
 
     private fun dispatchMms(
@@ -696,7 +681,8 @@ class SmsTransport(
                     sender = address, body = if (i == 0) text else "",
                     timestamp = now + i, outgoing = false, status = MessageStatus.RECEIVED,
                     mediaPath = path, mediaType = part.contentType,
-                )
+                ),
+                expectedConversation = convo,
             )
         }
         if (media.isEmpty()) {
@@ -705,7 +691,8 @@ class SmsTransport(
                     conversationId = convo.id, transportId = ID, externalId = null,
                     sender = address, body = text.ifBlank { "📎 MMS" }, timestamp = now,
                     outgoing = false, status = MessageStatus.RECEIVED,
-                )
+                ),
+                expectedConversation = convo,
             )
         }
         val preview = when {
@@ -822,41 +809,177 @@ class SmsTransport(
 
 internal enum class SmsSentOutcome { PENDING, ALL_SENT, FAILED }
 
-/** Tracks multipart SMS sent/delivered callbacks so a message completes only when every part does. */
-internal class SmsPartTracker {
-    private class State {
-        val sentOk = mutableSetOf<Int>()
-        var sentFailed = false
-        val deliveredOk = mutableSetOf<Int>()
+internal suspend fun applySmsSentStatus(
+    repo: UnifiedRepository,
+    rowId: Long,
+    outcome: SmsSentOutcome,
+    persistSentToTelephony: suspend (MessageEntity) -> String? = { null },
+) {
+    when (outcome) {
+        SmsSentOutcome.PENDING -> return
+        SmsSentOutcome.FAILED -> repo.upgradeFromPending(rowId, MessageStatus.FAILED)
+        SmsSentOutcome.ALL_SENT -> {
+            val msg = repo.message(rowId) ?: return
+            val extId = if (msg.externalId == null) persistSentToTelephony(msg) else null
+            if (extId != null) {
+                repo.inTransaction {
+                    val current = repo.message(rowId)?.status ?: return@inTransaction
+                    val next = if (current == MessageStatus.PENDING) MessageStatus.SENT else current
+                    repo.setSentResult(rowId, extId, next)
+                }
+            } else {
+                repo.upgradeFromPending(rowId, MessageStatus.SENT)
+            }
+        }
     }
+}
+
+internal suspend fun applySmsDeliveredStatus(repo: UnifiedRepository, rowId: Long) {
+    repo.inTransaction {
+        val current = repo.message(rowId)?.status ?: return@inTransaction
+        if (current == MessageStatus.PENDING || current == MessageStatus.SENT || current == MessageStatus.FAILED) {
+            repo.setMessageStatus(rowId, MessageStatus.DELIVERED)
+        }
+    }
+}
+
+/**
+ * Tracks multipart SMS sent/delivered callbacks so a message completes only when every part does.
+ * When [storageFile] is given, per-part results are persisted atomically on disk so callbacks
+ * arriving after process death still finish the row.
+ */
+internal class SmsPartTracker(private val storageFile: File? = null) {
+    private class State(
+        val sentOk: MutableSet<Int> = mutableSetOf(),
+        var sentFailed: Boolean = false,
+        val deliveredOk: MutableSet<Int> = mutableSetOf(),
+        var total: Int = 1,
+        var updatedAt: Long = System.currentTimeMillis(),
+    )
 
     private val states = mutableMapOf<Long, State>()
 
+    init {
+        load()
+    }
+
     @Synchronized fun reset(rowId: Long) {
-        states.remove(rowId)
+        if (states.remove(rowId) != null) persist()
     }
 
     @Synchronized fun onSent(rowId: Long, part: Int, total: Int, ok: Boolean): SmsSentOutcome {
-        if (total <= 1) return if (ok) SmsSentOutcome.ALL_SENT else SmsSentOutcome.FAILED
-        val state = states.getOrPut(rowId) { State() }
-        if (!ok) {
-            state.sentFailed = true
-            return SmsSentOutcome.FAILED
+        if (total <= 1) {
+            if (states.remove(rowId) != null) persist()
+            return if (ok) SmsSentOutcome.ALL_SENT else SmsSentOutcome.FAILED
         }
-        state.sentOk += part
-        return if (!state.sentFailed && state.sentOk.size >= total) SmsSentOutcome.ALL_SENT
-        else SmsSentOutcome.PENDING
+        val state = states.getOrPut(rowId) { State(total = total) }
+        state.total = total
+        state.updatedAt = System.currentTimeMillis()
+        val outcome = if (!ok) {
+            state.sentFailed = true
+            SmsSentOutcome.FAILED
+        } else {
+            state.sentOk += part
+            if (!state.sentFailed && state.sentOk.size >= total) SmsSentOutcome.ALL_SENT
+            else SmsSentOutcome.PENDING
+        }
+        if ((state.sentOk.size >= total || state.sentFailed) && state.deliveredOk.size >= total) {
+            states.remove(rowId)
+        }
+        persist()
+        return outcome
     }
 
     @Synchronized fun onDelivered(rowId: Long, part: Int, total: Int, ok: Boolean): Boolean {
         if (!ok) return false
-        if (total <= 1) return true
-        val state = states.getOrPut(rowId) { State() }
-        state.deliveredOk += part
-        if (state.deliveredOk.size >= total) {
-            states.remove(rowId)
+        if (total <= 1) {
+            if (states.remove(rowId) != null) persist()
             return true
         }
-        return false
+        val state = states.getOrPut(rowId) { State(total = total) }
+        state.total = total
+        state.updatedAt = System.currentTimeMillis()
+        state.deliveredOk += part
+        val allDelivered = state.deliveredOk.size >= total
+        if (allDelivered && (state.sentOk.size >= total || state.sentFailed)) {
+            states.remove(rowId)
+        }
+        persist()
+        return allDelivered
+    }
+
+    private fun load() {
+        val file = storageFile ?: return
+        if (!file.isFile) return
+        runCatching {
+            val root = org.json.JSONObject(file.readText(Charsets.UTF_8))
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val rowId = k.toLongOrNull() ?: continue
+                val obj = root.optJSONObject(k) ?: continue
+                val sent = mutableSetOf<Int>()
+                obj.optJSONArray("s")?.let { arr ->
+                    for (i in 0 until arr.length()) sent += arr.getInt(i)
+                }
+                val delivered = mutableSetOf<Int>()
+                obj.optJSONArray("d")?.let { arr ->
+                    for (i in 0 until arr.length()) delivered += arr.getInt(i)
+                }
+                states[rowId] = State(
+                    sentOk = sent,
+                    sentFailed = obj.optBoolean("f", false),
+                    deliveredOk = delivered,
+                    total = obj.optInt("t", 1),
+                    updatedAt = obj.optLong("u", System.currentTimeMillis()),
+                )
+            }
+        }
+    }
+
+    private fun persist() {
+        val file = storageFile ?: return
+        val now = System.currentTimeMillis()
+        if (states.size > MAX_PERSISTED_ROWS) {
+            val cutoff = now - STALE_AGE_MS
+            states.entries.removeAll { it.value.updatedAt < cutoff }
+            if (states.size > MAX_PERSISTED_ROWS) {
+                val keep = states.entries.sortedByDescending { it.value.updatedAt }
+                    .take(MAX_PERSISTED_ROWS).map { it.key }.toSet()
+                states.keys.retainAll(keep)
+            }
+        }
+        runCatching {
+            if (states.isEmpty()) {
+                file.delete()
+                return
+            }
+            val root = org.json.JSONObject()
+            for ((rowId, state) in states) {
+                val obj = org.json.JSONObject()
+                obj.put("s", org.json.JSONArray(state.sentOk.sorted()))
+                obj.put("f", state.sentFailed)
+                obj.put("d", org.json.JSONArray(state.deliveredOk.sorted()))
+                obj.put("t", state.total)
+                obj.put("u", state.updatedAt)
+                root.put(rowId.toString(), obj)
+            }
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.outputStream().use { out ->
+                out.write(root.toString().toByteArray(Charsets.UTF_8))
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(tmp.readBytes())
+                tmp.delete()
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_PERSISTED_ROWS = 200
+        private const val STALE_AGE_MS = 7L * 24 * 60 * 60 * 1000
     }
 }

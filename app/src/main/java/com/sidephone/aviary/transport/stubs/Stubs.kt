@@ -244,7 +244,8 @@ class IMessageTransport(
                     status = MessageStatus.PENDING,
                     replyToExternalId = replyGuid,
                     replyToPreview = replyTo?.let { it.body.ifBlank { null } },
-                )
+                ),
+                expectedConversation = conversation,
             )
             val shareTo = profileRecipients(conversation)
             val participants = participantsJson(conversation, shareProfile = shareTo.isNotEmpty())
@@ -628,7 +629,8 @@ class IMessageTransport(
                 status = MessageStatus.PENDING,
                 mediaPath = localPath,
                 mediaType = mime,
-            )
+            ),
+            expectedConversation = conversation,
         )
         try {
             val shareTo = profileRecipients(conversation)
@@ -977,7 +979,8 @@ class IMessageTransport(
                 replyToPreview = replyPreview,
                 mediaPath = mediaPath,
                 mediaType = mediaMime,
-            )
+            ),
+            expectedConversation = convo,
         )
         if (rowId > 0 && !fromMe) {
             val isGroup = groupKey != null

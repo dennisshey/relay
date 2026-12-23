@@ -323,7 +323,7 @@ fun AccountsScreen(
                         backupBusy = true
                         val result = runCatching {
                             withContext(Dispatchers.IO) {
-                                app.repository.restoreBackupSnapshot(snapshot)
+                                app.repository.restoreBackupSnapshot(snapshot, app.mediaStore)
                                 snapshot.conversations.size to snapshot.messages.size
                             }
                         }
