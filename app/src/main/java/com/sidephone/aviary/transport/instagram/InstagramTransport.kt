@@ -355,7 +355,7 @@ class InstagramTransport(
         item.optString("client_context").ifBlank { null }?.let { replyContexts[itemId] = it }
         // Reactions live on the item and can change on already-stored messages, so reconcile them
         // every poll (before the dedup return below).
-        reconcileReactions(convo, itemId, item, me)
+        reconcileReactions(itemId, item, me)
         // Also repairs recent group messages saved by older builds as if every member were the
         // first participant. Do this before the dedup return.
         if (repo.messageByExternal(ID, itemId) != null) {
@@ -453,58 +453,21 @@ class InstagramTransport(
      * reactions and the classic ❤️ "like"; our own reactions map to "me" so they don't duplicate
      * the optimistic one. Replacing the whole map also picks up removals.
      */
-    private suspend fun reconcileReactions(
-        convo: ConversationEntity, itemId: String, item: JSONObject, me: String?,
-    ) {
-        if (!item.has("reactions")) return
-        // What we had before, so a reaction that is genuinely new can be told apart from the
-        // ones this poll is merely re-reporting. A message we have never stored returns null
-        // here, which is what keeps the first sync of a thread from notifying for its whole
-        // back catalogue of reactions.
-        val existing = repo.messageByExternal(ID, itemId) // no reaction info in this item — leave as-is
-        val reactions = item.optJSONObject("reactions")
-        val map = JSONObject()
-        reactions?.optJSONArray("emojis")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val r = arr.optJSONObject(i) ?: continue
-                val emoji = r.optString("emoji")
-                if (emoji.isBlank()) continue
-                val sid = r.opt("sender_id")?.toString() ?: continue
-                map.put(if (sid == me) "me" else sid, emoji)
-            }
-        }
-        reactions?.optJSONArray("likes")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val r = arr.optJSONObject(i) ?: continue
-                val sid = r.opt("sender_id")?.toString() ?: continue
-                val key = if (sid == me) "me" else sid
-                if (!map.has(key)) map.put(key, "❤️")
-            }
-        }
-        // Only a new reaction, from someone else, on a message we sent.
-        if (existing != null && existing.outgoing) {
-            val before = org.json.JSONObject(existing.reactions ?: "{}")
-            val added = map.keys().asSequence()
-                .filter { it != "me" && map.optString(it) != before.optString(it) }
-                .firstOrNull()
-            if (added != null) {
-                val group = convo.isGroup
-                com.sidephone.aviary.data.Notifier.postReaction(
-                    context, convo.id,
-                    reactor = if (group) contactNames.get(added) ?: added else convo.title,
-                    emoji = map.optString(added),
-                    targetPreview = existing.body.ifBlank {
-                        com.sidephone.aviary.data.mediaLabel(existing.mediaType)
-                    },
-                    avatarPath = if (group) avatarStore.path(added) ?: avatarStore.path(convo.externalId)
-                        else avatarStore.path(convo.externalId),
-                    muted = convo.shouldSilenceNotification(isGroup = group, silenceSecondaryDirect = true),
-                    isGroup = group,
-                    groupTitle = if (group) convo.title else null,
-                )
-            }
-        }
-        repo.setReactionsByExternal(ID, itemId, if (map.length() == 0) null else map.toString())
+    private suspend fun reconcileReactions(itemId: String, item: JSONObject, me: String?) {
+        val notice = reconcileInstagramReactions(repo, itemId, item, me) ?: return
+        val targetConvo = notice.conversation
+        val group = targetConvo.isGroup
+        com.sidephone.aviary.data.Notifier.postReaction(
+            context, targetConvo.id,
+            reactor = if (group) contactNames.get(notice.reactorId) ?: notice.reactorId else targetConvo.title,
+            emoji = notice.emoji,
+            targetPreview = notice.targetPreview,
+            avatarPath = if (group) avatarStore.path(notice.reactorId) ?: avatarStore.path(targetConvo.externalId)
+                else avatarStore.path(targetConvo.externalId),
+            muted = targetConvo.shouldSilenceNotification(isGroup = group, silenceSecondaryDirect = true),
+            isGroup = group,
+            groupTitle = if (group) targetConvo.title else null,
+        )
     }
 
     private data class Rendered(
@@ -735,30 +698,18 @@ class InstagramTransport(
             mediaStore.importFile(file, storedMime)
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { return@withContext Result.failure(e) }
-        val rowId = repo.recordMessage(
-            MessageEntity(
-                conversationId = conversation.id, transportId = ID, externalId = null,
-                sender = "me", body = caption, timestamp = System.currentTimeMillis(),
-                outgoing = true, status = MessageStatus.PENDING,
-                mediaPath = localFile.absolutePath, mediaType = storedMime,
-            ),
-            expectedConversation = conversation,
-        )
         val target = directTarget(conversation)
-        val res = dispatchMedia(target, localFile, kind)
-        val threadId = res.threadId ?: if (conversation.externalId.startsWith("user:") && res.itemId != null) {
-            api.threadIdForUser(conversation.externalId.removePrefix("user:"))
-        } else null
-        if (conversation.externalId.startsWith("user:") && threadId != null) {
-            repo.setConversationExternalId(conversation.id, threadId)
-        }
-        repo.setSentResult(rowId, res.itemId, if (res.itemId != null) MessageStatus.SENT else MessageStatus.FAILED)
-        val resolvedThreadId = threadId ?: conversation.externalId.takeUnless { it.startsWith("user:") }
-        if (res.itemId != null && caption.isNotBlank() && resolvedThreadId != null) {
-            api.sendText(resolvedThreadId, caption)
-        }
-        if (res.itemId != null) Result.success(Unit)
-        else Result.failure(IllegalStateException(mediaFailMessage(kind)))
+        sendInstagramMediaWithCaption(
+            repo = repo,
+            conversation = conversation,
+            localPath = localFile.absolutePath,
+            storedMime = storedMime,
+            caption = caption,
+            failMessage = mediaFailMessage(kind),
+            sendMedia = { dispatchMedia(target, localFile, kind) },
+            resolveThreadId = { userId -> api.threadIdForUser(userId) },
+            sendCaption = { threadId, text -> api.sendText(threadId, text) },
+        )
     }
 
     override val supportsUnsend: Boolean get() = true
@@ -905,4 +856,136 @@ class InstagramTransport(
             "vanish_mode",
         )
     }
+}
+
+internal data class InstagramReactionNotice(
+    val conversation: ConversationEntity,
+    val reactorId: String,
+    val emoji: String,
+    val targetPreview: String,
+)
+
+/**
+ * Apply Instagram's reaction snapshot for [itemId] and return notification details when someone
+ * else added a new reaction to an outgoing message, using the post-transaction [ConversationEntity]
+ * the reacted message is actually stored in.
+ */
+internal suspend fun reconcileInstagramReactions(
+    repo: UnifiedRepository,
+    itemId: String,
+    item: JSONObject,
+    me: String?,
+): InstagramReactionNotice? {
+    if (!item.has("reactions")) return null
+    val reactions = item.optJSONObject("reactions")
+    val map = JSONObject()
+    reactions?.optJSONArray("emojis")?.let { arr ->
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            val emoji = r.optString("emoji")
+            if (emoji.isBlank()) continue
+            val sid = r.opt("sender_id")?.toString() ?: continue
+            map.put(if (sid == me) "me" else sid, emoji)
+        }
+    }
+    reactions?.optJSONArray("likes")?.let { arr ->
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            val sid = r.opt("sender_id")?.toString() ?: continue
+            val key = if (sid == me) "me" else sid
+            if (!map.has(key)) map.put(key, "❤️")
+        }
+    }
+    val updated = repo.setReactionsByExternal(
+        InstagramTransport.ID,
+        itemId,
+        if (map.length() == 0) null else map.toString(),
+    ) ?: return null
+    val existing = updated.previous
+    val targetConvo = updated.conversation ?: return null
+    if (!existing.outgoing) return null
+    val before = JSONObject(existing.reactions ?: "{}")
+    val added = map.keys().asSequence()
+        .filter { it != "me" && map.optString(it) != before.optString(it) }
+        .firstOrNull() ?: return null
+    return InstagramReactionNotice(
+        conversation = targetConvo,
+        reactorId = added,
+        emoji = map.optString(added),
+        targetPreview = existing.body.ifBlank {
+            com.sidephone.aviary.data.mediaLabel(existing.mediaType)
+        },
+    )
+}
+
+/**
+ * Send Instagram media (which has no native caption field) and, when [caption] is non-blank, send
+ * the caption as its own text row so a caption failure does not look sent and reports failure.
+ */
+internal suspend fun sendInstagramMediaWithCaption(
+    repo: UnifiedRepository,
+    conversation: ConversationEntity,
+    localPath: String,
+    storedMime: String,
+    caption: String,
+    failMessage: String,
+    sendMedia: () -> InstagramApi.NewThreadSend,
+    resolveThreadId: (String) -> String?,
+    sendCaption: (threadId: String, text: String) -> String?,
+): Result<Unit> {
+    val mediaTs = System.currentTimeMillis()
+    val mediaRowId = repo.recordMessage(
+        MessageEntity(
+            conversationId = conversation.id,
+            transportId = InstagramTransport.ID,
+            externalId = null,
+            sender = "me",
+            body = "",
+            timestamp = mediaTs,
+            outgoing = true,
+            status = MessageStatus.PENDING,
+            mediaPath = localPath,
+            mediaType = storedMime,
+        ),
+        expectedConversation = conversation,
+    )
+    val res = sendMedia()
+    val threadId = res.threadId ?: if (conversation.externalId.startsWith("user:") && res.itemId != null) {
+        resolveThreadId(conversation.externalId.removePrefix("user:"))
+    } else null
+    val currentConversation = if (conversation.externalId.startsWith("user:") && threadId != null) {
+        repo.setConversationExternalId(conversation.id, threadId)
+        conversation.copy(externalId = threadId)
+    } else {
+        conversation
+    }
+    repo.setSentResult(mediaRowId, res.itemId, if (res.itemId != null) MessageStatus.SENT else MessageStatus.FAILED)
+    if (res.itemId == null) {
+        return Result.failure(IllegalStateException(failMessage))
+    }
+    if (caption.isBlank()) {
+        return Result.success(Unit)
+    }
+    val captionRowId = repo.recordMessage(
+        MessageEntity(
+            conversationId = currentConversation.id,
+            transportId = InstagramTransport.ID,
+            externalId = null,
+            sender = "me",
+            body = caption,
+            timestamp = maxOf(System.currentTimeMillis(), mediaTs + 1),
+            outgoing = true,
+            status = MessageStatus.PENDING,
+        ),
+        expectedConversation = currentConversation,
+    )
+    val resolvedThreadId = threadId ?: currentConversation.externalId.takeUnless { it.startsWith("user:") }
+    val captionItemId = resolvedThreadId?.let { sendCaption(it, caption) }
+    repo.setSentResult(
+        captionRowId,
+        captionItemId,
+        if (captionItemId != null) MessageStatus.SENT else MessageStatus.FAILED,
+    )
+    return if (captionItemId != null) Result.success(Unit)
+    else Result.failure(IllegalStateException("Instagram caption send failed"))
 }

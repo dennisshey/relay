@@ -376,6 +376,7 @@ private fun SignalPicker(
             GroupPickerControls(
                 groupMode = groupMode,
                 selectedLabels = selected.map { it.label },
+                minMembers = SIGNAL_GROUP_MIN_MEMBERS,
                 groupName = groupName,
                 busy = busy,
                 onToggleGroupMode = {
@@ -456,6 +457,7 @@ private fun InstagramPicker(
             GroupPickerControls(
                 groupMode = groupMode,
                 selectedLabels = selected.map { it.fullName.ifBlank { "@${it.username}" } },
+                minMembers = INSTAGRAM_GROUP_MIN_MEMBERS,
                 groupName = groupName,
                 busy = busy,
                 onToggleGroupMode = {
@@ -485,10 +487,17 @@ private fun InstagramPicker(
     }
 }
 
+internal const val SIGNAL_GROUP_MIN_MEMBERS = 1
+internal const val INSTAGRAM_GROUP_MIN_MEMBERS = 2
+
+internal fun canStartGroup(selectedCount: Int, minMembers: Int): Boolean =
+    selectedCount >= minMembers
+
 @Composable
 private fun GroupPickerControls(
     groupMode: Boolean,
     selectedLabels: List<String>,
+    minMembers: Int,
     groupName: String,
     busy: Boolean,
     onToggleGroupMode: () -> Unit,
@@ -506,7 +515,7 @@ private fun GroupPickerControls(
                 fontWeight = FontWeight.Medium,
             )
         }
-        if (groupMode && selectedLabels.size >= 2) {
+        if (groupMode && canStartGroup(selectedLabels.size, minMembers)) {
             Spacer(Modifier.weight(1f))
             Button(onClick = onStart, enabled = !busy) {
                 Text("Start (${selectedLabels.size})")

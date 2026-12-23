@@ -114,6 +114,18 @@ class SmsTransport(
                     )
                 }
                 val (text, media) = mmsBody(mmsId)
+                if (!outgoing && media.isEmpty() && text.isNotBlank()) {
+                    recordIncomingSmsOrReaction(
+                        repo = repo,
+                        convo = convo,
+                        externalId = extId,
+                        sender = sender,
+                        body = text,
+                        timestamp = dateMs,
+                        countUnread = false,
+                    )
+                    continue
+                }
                 // One row per media part, like live MMS receive; extra parts get derived ids.
                 media.ifEmpty { listOf(null) }.forEachIndexed { i, part ->
                     repo.recordMessage(
@@ -256,20 +268,32 @@ class SmsTransport(
                 val outgoing = c.getInt(iType) != Telephony.Sms.MESSAGE_TYPE_INBOX
 
                 val convo = upsertSmsConversation(threadId, address)
-                repo.recordMessage(
-                    MessageEntity(
-                        conversationId = convo.id,
-                        transportId = ID,
+                if (!outgoing) {
+                    recordIncomingSmsOrReaction(
+                        repo = repo,
+                        convo = convo,
                         externalId = extId,
-                        sender = if (outgoing) "me" else address,
+                        sender = address,
                         body = body,
                         timestamp = date,
-                        outgoing = outgoing,
-                        status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED,
-                    ),
-                    countUnread = false, // don't re-badge history on import
-                    expectedConversation = convo,
-                )
+                        countUnread = false,
+                    )
+                } else {
+                    repo.recordMessage(
+                        MessageEntity(
+                            conversationId = convo.id,
+                            transportId = ID,
+                            externalId = extId,
+                            sender = "me",
+                            body = body,
+                            timestamp = date,
+                            outgoing = true,
+                            status = MessageStatus.SENT,
+                        ),
+                        countUnread = false, // don't re-badge history on import
+                        expectedConversation = convo,
+                    )
+                }
             }
         }
     }
@@ -358,21 +382,21 @@ class SmsTransport(
             Telephony.Threads.getOrCreateThreadId(context, address)
         }
         val convo = upsertSmsConversation(threadId.toString(), address)
-        val stored = repo.recordMessageWithConversation(
-            MessageEntity(
-                conversationId = convo.id,
-                transportId = ID,
-                externalId = uri?.lastPathSegment,
-                sender = address,
-                body = body,
-                timestamp = System.currentTimeMillis(),
-                outgoing = false,
-                status = MessageStatus.RECEIVED,
-            ),
-            expectedConversation = convo,
-        )
-        if (stored is com.sidephone.aviary.data.RecordMessageOutcome.Inserted) {
-            notifyIncoming(stored.conversation, body)
+        when (val outcome = recordIncomingSmsOrReaction(
+            repo = repo,
+            convo = convo,
+            externalId = uri?.lastPathSegment,
+            sender = address,
+            body = body,
+            timestamp = System.currentTimeMillis(),
+        )) {
+            is IncomingSmsOutcome.MessageInserted -> notifyIncoming(outcome.conversation, body)
+            is IncomingSmsOutcome.ReactionApplied -> {
+                if (outcome.add && outcome.target.outgoing) {
+                    notifyReaction(outcome.conversation, address, outcome.emoji, outcome.target)
+                }
+            }
+            is IncomingSmsOutcome.MessageSkipped -> Unit
         }
     }
 
@@ -719,20 +743,25 @@ class SmsTransport(
             }
         }
         if (media.isEmpty()) {
-            when (val stored = repo.recordMessageWithConversation(
-                MessageEntity(
-                    conversationId = targetConvo.id, transportId = ID, externalId = null,
-                    sender = address, body = text.ifBlank { "📎 MMS" }, timestamp = now,
-                    outgoing = false, status = MessageStatus.RECEIVED,
-                ),
-                expectedConversation = targetConvo,
+            when (val outcome = recordIncomingSmsOrReaction(
+                repo = repo,
+                convo = targetConvo,
+                externalId = null,
+                sender = address,
+                body = text.ifBlank { "📎 MMS" },
+                timestamp = now,
             )) {
-                is com.sidephone.aviary.data.RecordMessageOutcome.Inserted -> {
-                    targetConvo = stored.conversation
+                is IncomingSmsOutcome.MessageInserted -> {
+                    targetConvo = outcome.conversation
                     inserted = true
                 }
-                is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
-                    stored.conversation?.let { targetConvo = it }
+                is IncomingSmsOutcome.ReactionApplied -> {
+                    if (outcome.add && outcome.target.outgoing) {
+                        notifyReaction(outcome.conversation, address, outcome.emoji, outcome.target)
+                    }
+                    return
+                }
+                is IncomingSmsOutcome.MessageSkipped -> Unit
             }
         }
         val preview = when {
@@ -796,6 +825,27 @@ class SmsTransport(
             context, convo.id,
             sender = if (isGroup) senderName else convo.title,
             body = body,
+            avatarPath = avatarStore.path(convo.externalId),
+            isGroup = isGroup,
+            groupTitle = if (isGroup) convo.title else null,
+            muted = convo.blocked || convo.muted,
+        )
+    }
+
+    private fun notifyReaction(
+        convo: ConversationEntity,
+        sender: String,
+        emoji: String,
+        target: MessageEntity,
+    ) {
+        val isGroup = convo.externalId.startsWith("group:")
+        val reactor = lookupContactName(sender) ?: if (isGroup) sender else convo.title
+        com.sidephone.aviary.data.Notifier.postReaction(
+            context,
+            convo.id,
+            reactor = reactor,
+            emoji = emoji,
+            targetPreview = target.body.ifBlank { com.sidephone.aviary.data.mediaLabel(target.mediaType) },
             avatarPath = avatarStore.path(convo.externalId),
             isGroup = isGroup,
             groupTitle = if (isGroup) convo.title else null,
@@ -1065,5 +1115,190 @@ internal fun formatSmsReactionText(
             "❓", "?" -> "Removed a question from $target"
             else -> "Removed $emoji from $target"
         }
+    }
+}
+
+internal sealed interface SmsReactionTarget {
+    data class Quote(val text: String) : SmsReactionTarget
+    data object Image : SmsReactionTarget
+    data object Video : SmsReactionTarget
+    data object Audio : SmsReactionTarget
+    data object Attachment : SmsReactionTarget
+}
+
+internal data class ParsedSmsReaction(
+    val emoji: String,
+    val add: Boolean,
+    val target: SmsReactionTarget,
+)
+
+internal sealed interface IncomingSmsOutcome {
+    data class MessageInserted(val conversation: ConversationEntity) : IncomingSmsOutcome
+    data object MessageSkipped : IncomingSmsOutcome
+    data class ReactionApplied(
+        val conversation: ConversationEntity,
+        val target: MessageEntity,
+        val emoji: String,
+        val add: Boolean,
+    ) : IncomingSmsOutcome
+}
+
+private val SMS_ADD_PREFIXES = listOf(
+    "Loved " to "❤️",
+    "Liked " to "👍",
+    "Disliked " to "👎",
+    "Laughed at " to "😂",
+    "Emphasized " to "‼️",
+    "Questioned " to "❓",
+)
+
+private val SMS_REMOVE_PREFIXES = listOf(
+    "Removed a heart from " to "❤️",
+    "Removed a like from " to "👍",
+    "Removed a dislike from " to "👎",
+    "Removed a laugh from " to "😂",
+    "Removed an emphasis from " to "‼️",
+    "Removed a question from " to "❓",
+)
+
+private fun isEmojiToken(token: String): Boolean =
+    token.isNotEmpty() && token.none { it.isWhitespace() || it in 'a'..'z' || it in 'A'..'Z' }
+
+private fun parseSmsReactionTarget(raw: String): SmsReactionTarget? {
+    val s = raw.trim()
+    if (s.length >= 3 && s.startsWith("“") && s.endsWith("”")) {
+        return SmsReactionTarget.Quote(s.substring(1, s.length - 1))
+    }
+    if (s.length >= 3 && s.startsWith("\"") && s.endsWith("\"")) {
+        return SmsReactionTarget.Quote(s.substring(1, s.length - 1))
+    }
+    return when (s) {
+        "an image", "a photo" -> SmsReactionTarget.Image
+        "a video", "a movie" -> SmsReactionTarget.Video
+        "an audio message" -> SmsReactionTarget.Audio
+        "an attachment" -> SmsReactionTarget.Attachment
+        else -> null
+    }
+}
+
+/**
+ * Parse an incoming iOS Messages / Google Messages SMS reaction fallback phrase (add or remove).
+ * Returns null when [body] is an ordinary message rather than a reaction phrase.
+ */
+internal fun parseSmsReactionText(body: String): ParsedSmsReaction? {
+    val trimmed = body.trim()
+    for ((prefix, emoji) in SMS_ADD_PREFIXES) {
+        if (trimmed.startsWith(prefix)) {
+            val target = parseSmsReactionTarget(trimmed.removePrefix(prefix)) ?: return null
+            return ParsedSmsReaction(emoji = emoji, add = true, target = target)
+        }
+    }
+    if (trimmed.startsWith("Reacted ")) {
+        val rest = trimmed.removePrefix("Reacted ")
+        val sep = rest.indexOf(" to ")
+        if (sep > 0) {
+            val emoji = rest.substring(0, sep).trim()
+            if (isEmojiToken(emoji)) {
+                val target = parseSmsReactionTarget(rest.substring(sep + 4)) ?: return null
+                return ParsedSmsReaction(emoji = emoji, add = true, target = target)
+            }
+        }
+    }
+    for ((prefix, emoji) in SMS_REMOVE_PREFIXES) {
+        if (trimmed.startsWith(prefix)) {
+            val target = parseSmsReactionTarget(trimmed.removePrefix(prefix)) ?: return null
+            return ParsedSmsReaction(emoji = emoji, add = false, target = target)
+        }
+    }
+    if (trimmed.startsWith("Removed ")) {
+        val rest = trimmed.removePrefix("Removed ")
+        val sep = rest.indexOf(" from ")
+        if (sep > 0) {
+            val emoji = rest.substring(0, sep).trim()
+            if (isEmojiToken(emoji)) {
+                val target = parseSmsReactionTarget(rest.substring(sep + 6)) ?: return null
+                return ParsedSmsReaction(emoji = emoji, add = false, target = target)
+            }
+        }
+    }
+    return null
+}
+
+/** Find the most recent message in [recentNewestFirst] matching [target], or null. */
+internal fun findSmsReactionTarget(
+    recentNewestFirst: List<MessageEntity>,
+    target: SmsReactionTarget,
+): MessageEntity? = when (target) {
+    is SmsReactionTarget.Quote -> {
+        val q = target.text
+        recentNewestFirst.firstOrNull { msg ->
+            val candidate = msg.body.trim().replace('\n', ' ')
+            if (candidate.isEmpty()) {
+                false
+            } else if (candidate == q) {
+                true
+            } else if (q.endsWith("…") && q.length > 1) {
+                candidate.startsWith(q.dropLast(1))
+            } else if (q.endsWith("...") && q.length > 3) {
+                candidate.startsWith(q.dropLast(3))
+            } else {
+                false
+            }
+        }
+    }
+    is SmsReactionTarget.Image -> recentNewestFirst.firstOrNull { it.mediaType?.startsWith("image/") == true }
+    is SmsReactionTarget.Video -> recentNewestFirst.firstOrNull { it.mediaType?.startsWith("video/") == true }
+    is SmsReactionTarget.Audio -> recentNewestFirst.firstOrNull { it.mediaType?.startsWith("audio/") == true }
+    is SmsReactionTarget.Attachment -> recentNewestFirst.firstOrNull { it.mediaPath != null || it.mediaUrl != null }
+}
+
+/**
+ * Apply an incoming SMS/MMS body as a reaction on an earlier message in [convo] when it parses as
+ * a reaction phrase and matches a message in the same thread; otherwise store it as a normal text.
+ */
+internal suspend fun recordIncomingSmsOrReaction(
+    repo: UnifiedRepository,
+    convo: ConversationEntity,
+    externalId: String?,
+    sender: String,
+    body: String,
+    timestamp: Long,
+    countUnread: Boolean = true,
+): IncomingSmsOutcome {
+    val parsed = parseSmsReactionText(body)
+    if (parsed != null) {
+        val matched = repo.applyReactionMatching(
+            expectedConversation = convo,
+            from = sender,
+            emoji = if (parsed.add) parsed.emoji else null,
+            remove = !parsed.add,
+        ) { recent -> findSmsReactionTarget(recent, parsed.target) }
+        if (matched != null) {
+            return IncomingSmsOutcome.ReactionApplied(
+                conversation = matched.first,
+                target = matched.second,
+                emoji = parsed.emoji,
+                add = parsed.add,
+            )
+        }
+    }
+    return when (val stored = repo.recordMessageWithConversation(
+        MessageEntity(
+            conversationId = convo.id,
+            transportId = SmsTransport.ID,
+            externalId = externalId,
+            sender = sender,
+            body = body,
+            timestamp = timestamp,
+            outgoing = false,
+            status = MessageStatus.RECEIVED,
+        ),
+        countUnread = countUnread,
+        expectedConversation = convo,
+    )) {
+        is com.sidephone.aviary.data.RecordMessageOutcome.Inserted ->
+            IncomingSmsOutcome.MessageInserted(stored.conversation)
+        is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
+            IncomingSmsOutcome.MessageSkipped
     }
 }

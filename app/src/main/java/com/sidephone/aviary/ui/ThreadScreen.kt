@@ -166,6 +166,7 @@ fun ThreadScreen(
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var forwarding by remember { mutableStateOf<MessageEntity?>(null) }
     var pendingDeleteMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var pendingUnsendMessage by remember { mutableStateOf<MessageEntity?>(null) }
 
     // Search jump + brief highlight (from inbox search) and in-thread search state.
     var pendingJumpMessageId by remember(conversationId, focusMessageId) {
@@ -542,6 +543,23 @@ fun ThreadScreen(
                 onDismiss = { pendingDeleteMessage = null },
             )
         }
+        pendingUnsendMessage?.let { msgToUnsend ->
+            ConfirmDeleteDialog(
+                title = "Unsend message?",
+                body = "This removes it for everyone in the chat.",
+                confirmLabel = "Unsend",
+                dismissLabel = "Cancel",
+                onConfirm = {
+                    pendingUnsendMessage = null
+                    scope.launch {
+                        app.transports.byId(msgToUnsend.transportId)
+                            ?.unsendMessage(convo ?: return@launch, msgToUnsend)
+                            ?.onFailure { e -> snackbar.showSnackbar(e.message ?: "Unsend failed") }
+                    }
+                },
+                onDismiss = { pendingUnsendMessage = null },
+            )
+        }
         renaming?.let { current ->
             var text by remember(current) { mutableStateOf(current) }
             AlertDialog(
@@ -688,13 +706,7 @@ fun ThreadScreen(
                             canUnsend = msg.outgoing && msg.externalId != null &&
                                 app.transports.byId(msg.transportId)?.supportsUnsend == true,
                             onEdit = { editingMessage = msg; replyingTo = null; draft = msg.body },
-                            onUnsend = {
-                                scope.launch {
-                                    app.transports.byId(msg.transportId)
-                                        ?.unsendMessage(convo ?: return@launch, msg)
-                                        ?.onFailure { e -> snackbar.showSnackbar(e.message ?: "Unsend failed") }
-                                }
-                            },
+                            onUnsend = { pendingUnsendMessage = msg },
                             onReply = { replyingTo = msg },
                             onForward = { forwarding = msg },
                             onReact = { emoji, add ->

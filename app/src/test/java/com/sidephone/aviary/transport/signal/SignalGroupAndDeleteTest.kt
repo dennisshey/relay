@@ -121,4 +121,42 @@ class SignalGroupAndDeleteTest {
         assertEquals(1, remaining.size)
         assertNotNull(remaining.firstOrNull { it.externalId == "out:6000" })
     }
+
+    @Test
+    fun validateSignalGroupMembersAcceptsOneOtherMemberAndRejectsEmptyOrSelfOnly() {
+        val me = "00000000-0000-0000-0000-000000000001"
+        val alice = "00000000-0000-0000-0000-000000000002"
+        val bob = "00000000-0000-0000-0000-000000000003"
+
+        assertEquals(listOf(alice), validateSignalGroupMembers(me, listOf(alice)))
+        assertEquals(listOf(alice), validateSignalGroupMembers(me, listOf(me, alice, alice)))
+        assertEquals(listOf(alice, bob), validateSignalGroupMembers(me, listOf(alice, bob)))
+
+        var emptyRejected = false
+        try {
+            validateSignalGroupMembers(me, emptyList())
+        } catch (_: IllegalArgumentException) {
+            emptyRejected = true
+        }
+        assertEquals(true, emptyRejected)
+
+        var selfOnlyRejected = false
+        try {
+            validateSignalGroupMembers(me, listOf(me, "  "))
+        } catch (_: IllegalArgumentException) {
+            selfOnlyRejected = true
+        }
+        assertEquals(true, selfOnlyRejected)
+    }
+
+    @Test
+    fun groupStartThresholdsAllowOneForSignalAndRequireTwoForInstagram() {
+        assertEquals(false, com.sidephone.aviary.ui.canStartGroup(0, com.sidephone.aviary.ui.SIGNAL_GROUP_MIN_MEMBERS))
+        assertEquals(true, com.sidephone.aviary.ui.canStartGroup(1, com.sidephone.aviary.ui.SIGNAL_GROUP_MIN_MEMBERS))
+        assertEquals(true, com.sidephone.aviary.ui.canStartGroup(2, com.sidephone.aviary.ui.SIGNAL_GROUP_MIN_MEMBERS))
+
+        assertEquals(false, com.sidephone.aviary.ui.canStartGroup(0, com.sidephone.aviary.ui.INSTAGRAM_GROUP_MIN_MEMBERS))
+        assertEquals(false, com.sidephone.aviary.ui.canStartGroup(1, com.sidephone.aviary.ui.INSTAGRAM_GROUP_MIN_MEMBERS))
+        assertEquals(true, com.sidephone.aviary.ui.canStartGroup(2, com.sidephone.aviary.ui.INSTAGRAM_GROUP_MIN_MEMBERS))
+    }
 }

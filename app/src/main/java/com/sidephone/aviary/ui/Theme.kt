@@ -191,26 +191,29 @@ fun SegmentedControl(
     }
 }
 
-/** Standard delete confirmation dialog for conversations and messages. */
+/** Standard destructive confirmation dialog for conversations and messages. */
 @Composable
 fun ConfirmDeleteDialog(
     title: String,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    body: String = "This removes it from this phone.",
+    confirmLabel: String = "Delete",
+    dismissLabel: String = "Cancel",
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
         title = { Text(title, fontWeight = FontWeight.SemiBold) },
-        text = { Text("This removes it from this phone.") },
+        text = { Text(body) },
         confirmButton = {
             TextButton(onClick = onConfirm) {
-                Text("Delete", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                Text(confirmLabel, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text(dismissLabel)
             }
         },
     )

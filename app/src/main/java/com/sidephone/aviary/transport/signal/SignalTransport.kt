@@ -527,11 +527,11 @@ class SignalTransport(
                         displayNames += contactNames.get(aci) ?: trimmed.removePrefix("@")
                     }
                 }
-                require(resolvedAcis.size >= 2) { "A group needs at least two people" }
+                val members = validateSignalGroupMembers(myAci, resolvedAcis)
 
                 val knownKeys = HashMap<String, ByteArray>()
                 val protocolStore = aciStore()
-                for (aci in resolvedAcis) {
+                for (aci in members) {
                     protocolStore.profileKey(aci)?.let { knownKeys[aci] = it }
                 }
 
@@ -547,7 +547,7 @@ class SignalTransport(
                     pni = myPni,
                     selfProfileKey = selfProfileKey,
                     title = title,
-                    memberAcis = resolvedAcis.toList(),
+                    memberAcis = members,
                     knownProfileKeys = knownKeys,
                 )
 
@@ -922,4 +922,17 @@ class SignalTransport(
         private val UUID_RE =
             Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
     }
+}
+
+/** Validate and deduplicate other members for Signal GroupV2 creation (at least one other person). */
+internal fun validateSignalGroupMembers(myAci: String, resolvedAcis: Collection<String>): List<String> {
+    val others = LinkedHashSet<String>()
+    for (raw in resolvedAcis) {
+        val aci = raw.trim()
+        if (aci.isNotEmpty() && !aci.equals(myAci, ignoreCase = true)) {
+            others.add(aci)
+        }
+    }
+    require(others.isNotEmpty()) { "A group needs at least one other person" }
+    return others.toList()
 }

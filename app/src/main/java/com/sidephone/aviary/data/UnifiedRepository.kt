@@ -15,6 +15,16 @@ sealed interface RecordMessageOutcome {
 }
 
 /**
+ * Result of replacing a message's reaction map by external id: [previous] is the row before
+ * writing (for diffing newly added reactions) and [conversation] is the authoritative post-restore
+ * conversation the row belongs to.
+ */
+data class ReactionUpdateResult(
+    val previous: MessageEntity,
+    val conversation: ConversationEntity?,
+)
+
+/**
  * The single store behind the unified inbox. Transports feed it; the UI reads it.
  */
 class UnifiedRepository internal constructor(
@@ -328,11 +338,20 @@ class UnifiedRepository internal constructor(
 
     suspend fun stripPlaceholderChars() = messagesDao.stripPlaceholderChars()
 
-    /** Replace a message's whole reaction map (JSON {"sender":"emoji"}); no-op if unchanged. */
-    suspend fun setReactionsByExternal(transportId: String, externalId: String, reactions: String?) {
-        val msg = messagesDao.getByExternal(transportId, externalId) ?: return
-        if (msg.reactions == reactions) return
-        messagesDao.setReactions(msg.id, reactions)
+    /** Replace a message's whole reaction map (JSON {"sender":"emoji"}); no-op if unchanged.
+     *  Serialized with [restoreLock] and returns the pre-update message + authoritative conversation. */
+    suspend fun setReactionsByExternal(
+        transportId: String,
+        externalId: String,
+        reactions: String?,
+    ): ReactionUpdateResult? = restoreLock.withLock {
+        inTransaction {
+            val msg = messagesDao.getByExternal(transportId, externalId) ?: return@inTransaction null
+            if (msg.reactions != reactions) {
+                messagesDao.setReactions(msg.id, reactions)
+            }
+            ReactionUpdateResult(msg, conversationsDao.get(msg.conversationId))
+        }
     }
 
     /** Repair sender attribution when a transport learns participant identities after insertion. */
@@ -435,11 +454,45 @@ class UnifiedRepository internal constructor(
     /** Add or remove a tapback/reaction on a target message (one per person). */
     suspend fun applyReaction(
         transportId: String, targetExternalId: String, from: String, emoji: String?, remove: Boolean,
-    ) {
-        val msg = messagesDao.getByExternal(transportId, targetExternalId) ?: return
-        val map = org.json.JSONObject(msg.reactions ?: "{}")
-        if (remove || emoji.isNullOrEmpty()) map.remove(from) else map.put(from, emoji)
-        messagesDao.setReactions(msg.id, if (map.length() == 0) null else map.toString())
+    ) = restoreLock.withLock {
+        inTransaction {
+            val msg = messagesDao.getByExternal(transportId, targetExternalId) ?: return@inTransaction
+            val map = org.json.JSONObject(msg.reactions ?: "{}")
+            if (remove || emoji.isNullOrEmpty()) map.remove(from) else map.put(from, emoji)
+            messagesDao.setReactions(msg.id, if (map.length() == 0) null else map.toString())
+        }
+    }
+
+    /**
+     * Find an earlier message in [expectedConversation] matched by [matcher] (given messages newest
+     * first) and apply or remove a reaction from [from]. Returns the authoritative conversation and
+     * updated message when matched, or null when nothing matched.
+     */
+    suspend fun applyReactionMatching(
+        expectedConversation: ConversationEntity,
+        from: String,
+        emoji: String?,
+        remove: Boolean,
+        matcher: (List<MessageEntity>) -> MessageEntity?,
+    ): Pair<ConversationEntity, MessageEntity>? = restoreLock.withLock {
+        inTransaction {
+            val current = conversationsDao.get(expectedConversation.id)
+            val convo = if (current != null &&
+                current.transportId == expectedConversation.transportId &&
+                current.externalId == expectedConversation.externalId
+            ) {
+                current
+            } else {
+                conversationsDao.byExternal(expectedConversation.transportId, expectedConversation.externalId)
+            } ?: return@inTransaction null
+            val recent = messagesDao.recentForConversation(convo.id, limit = 200)
+            val target = matcher(recent) ?: return@inTransaction null
+            val map = org.json.JSONObject(target.reactions ?: "{}")
+            if (remove || emoji.isNullOrEmpty()) map.remove(from) else map.put(from, emoji)
+            val updated = if (map.length() == 0) null else map.toString()
+            messagesDao.setReactions(target.id, updated)
+            convo to target.copy(reactions = updated)
+        }
     }
 
     suspend fun setMessageStatus(id: Long, status: MessageStatus) =

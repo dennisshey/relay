@@ -509,4 +509,122 @@ class UnifiedRepositoryTest {
         assertTrue(repo.conversations().first().any { it.id == sms.id })
         assertTrue(repo.archivedConversations().first().none { it.id == sms.id })
     }
+
+    @Test
+    fun applyReactionAndSetReactionsByExternalWaitForRestoreLockAndSurviveDeleteAll() = runBlocking {
+        val destDir = Files.createTempDirectory("relay-m4-media").toFile()
+        try {
+            val destMedia = MediaStore(destDir)
+            val store = InMemoryStore()
+            val repo = store.repository()
+
+            val convo = repo.upsertConversation("signal", "aci-alice", "+13145550101", "Alice", InboxCategory.PRIMARY)
+            repo.recordMessage(
+                MessageEntity(
+                    conversationId = convo.id,
+                    transportId = "signal",
+                    externalId = "out:100",
+                    sender = "me",
+                    body = "Hi",
+                    timestamp = 100L,
+                    outgoing = true,
+                    status = MessageStatus.SENT,
+                ),
+                expectedConversation = convo,
+            )
+
+            val photoBytes = byteArrayOf(1, 2, 3, 4)
+            val backup = BackupSnapshot(
+                conversations = listOf(
+                    ConversationEntity(
+                        id = 7L,
+                        transportId = "signal",
+                        externalId = "aci-alice",
+                        address = "+13145550101",
+                        title = "Alice",
+                        lastMessageAt = 100L,
+                        lastPreview = "Hi",
+                    ),
+                    ConversationEntity(
+                        id = 8L,
+                        transportId = "instagram",
+                        externalId = "ig-thread-1",
+                        address = "alice",
+                        title = "Alice IG",
+                        lastMessageAt = 200L,
+                        lastPreview = "Photo",
+                    ),
+                ),
+                messages = listOf(
+                    MessageEntity(
+                        id = 70L,
+                        conversationId = 7L,
+                        transportId = "signal",
+                        externalId = "out:100",
+                        sender = "me",
+                        body = "Hi",
+                        timestamp = 100L,
+                        outgoing = true,
+                        status = MessageStatus.SENT,
+                    ),
+                    MessageEntity(
+                        id = 80L,
+                        conversationId = 8L,
+                        transportId = "instagram",
+                        externalId = "ig-item-200",
+                        sender = "me",
+                        body = "Photo",
+                        timestamp = 200L,
+                        outgoing = true,
+                        status = MessageStatus.SENT,
+                        mediaPath = "/old/pic.jpg",
+                        mediaType = "image/jpeg",
+                    ),
+                ),
+                linkPreviews = emptyList(),
+                attachments = listOf(BackupAttachment(path = "/old/pic.jpg", bytes = photoBytes)),
+            )
+
+            val attachmentWriteStarted = CompletableDeferred<Unit>()
+            val allowRestoreFinish = CountDownLatch(1)
+
+            val restoreJob = launch(Dispatchers.IO) {
+                repo.restoreBackupSnapshot(backup, destMedia) {
+                    attachmentWriteStarted.complete(Unit)
+                    allowRestoreFinish.await(5, TimeUnit.SECONDS)
+                }
+            }
+
+            attachmentWriteStarted.await()
+
+            val applyJob = launch(Dispatchers.Default) {
+                repo.applyReaction("signal", "out:100", "aci-alice", "❤️", remove = false)
+            }
+            var setResult: ReactionUpdateResult? = null
+            val setJob = launch(Dispatchers.Default) {
+                setResult = repo.setReactionsByExternal("instagram", "ig-item-200", """{"alice-pk":"🔥"}""")
+            }
+
+            delay(50)
+            assertTrue(applyJob.isActive)
+            assertTrue(setJob.isActive)
+
+            allowRestoreFinish.countDown()
+            restoreJob.join()
+            applyJob.join()
+            setJob.join()
+
+            val sigMsg = repo.messageByExternal("signal", "out:100")
+            assertNotNull(sigMsg)
+            assertEquals("""{"aci-alice":"❤️"}""", sigMsg!!.reactions)
+
+            val igMsg = repo.messageByExternal("instagram", "ig-item-200")
+            assertNotNull(igMsg)
+            assertEquals("""{"alice-pk":"🔥"}""", igMsg!!.reactions)
+            assertNotNull(setResult)
+            assertEquals(8L, setResult!!.conversation?.id)
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
 }

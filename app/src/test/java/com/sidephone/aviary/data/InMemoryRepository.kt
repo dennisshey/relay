@@ -170,6 +170,11 @@ internal class InMemoryStore {
                 .sortedWith(compareBy<MessageEntity> { it.timestamp }.thenBy { it.id })
         )
 
+        override suspend fun recentForConversation(conversationId: Long, limit: Int): List<MessageEntity> =
+            messages.values.filter { it.conversationId == conversationId }
+                .sortedWith(compareByDescending<MessageEntity> { it.timestamp }.thenByDescending { it.id })
+                .take(limit)
+
         override fun forConversationPaged(conversationId: Long, limit: Int): Flow<List<MessageEntity>> = flowOf(
             messages.values.filter { it.conversationId == conversationId }
                 .sortedWith(compareByDescending<MessageEntity> { it.timestamp }.thenByDescending { it.id })

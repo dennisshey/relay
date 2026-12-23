@@ -298,6 +298,9 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC, id ASC")
     fun forConversation(conversationId: Long): Flow<List<MessageEntity>>
 
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp DESC, id DESC LIMIT :limit")
+    suspend fun recentForConversation(conversationId: Long, limit: Int = 200): List<MessageEntity>
+
     /**
      * The most recent [limit] messages, returned oldest-first for display. A growing window: the
      * thread opens with a small page instead of loading an entire (possibly huge) history, and the

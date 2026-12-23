@@ -60,6 +60,7 @@ import com.sidephone.aviary.transport.imessage.IMessageTransport
 import com.sidephone.aviary.transport.instagram.InstagramTransport
 import com.sidephone.aviary.transport.signal.SignalTransport
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -340,30 +341,34 @@ fun AccountsScreen(
                             backupBusy = true
                             val result = runCatching {
                                 withContext(Dispatchers.IO) {
-                                    if (snapshot.accounts.hasSignal) app.signalTransport.resetStoresForRestore()
-                                    if (snapshot.accounts.hasInstagram) app.instagramTransport.stopForRestore()
-                                    app.repository.restoreBackupSnapshot(snapshot, app.mediaStore)
-                                    var needsRestartForImessage = false
-                                    if (snapshot.accounts.hasAny) {
-                                        AccountBackup.restoreAccounts(context, snapshot.accounts)
-                                        if (snapshot.accounts.contactNames.isNotEmpty()) app.contactNames.reload()
-                                        if (snapshot.accounts.hasSignal) app.signalTransport.start()
-                                        if (snapshot.accounts.hasInstagram) app.instagramTransport.start()
-                                        if (snapshot.accounts.hasImessage) {
-                                            if (app.imessageTransport.isNativeInitialized()) {
-                                                needsRestartForImessage = true
-                                            } else {
-                                                app.imessageTransport.start()
-                                            }
-                                        }
-                                    }
-                                    Triple(snapshot.conversations.size, snapshot.messages.size, needsRestartForImessage)
+                                    performBackupRestore(
+                                        hasSignal = snapshot.accounts.hasSignal,
+                                        hasInstagram = snapshot.accounts.hasInstagram,
+                                        hasImessage = snapshot.accounts.hasImessage,
+                                        hasAnyAccounts = snapshot.accounts.hasAny,
+                                        hasContactNames = snapshot.accounts.contactNames.isNotEmpty(),
+                                        conversationsCount = snapshot.conversations.size,
+                                        messagesCount = snapshot.messages.size,
+                                        stopSignal = { app.signalTransport.resetStoresForRestore() },
+                                        stopInstagram = { app.instagramTransport.stopForRestore() },
+                                        restoreDb = { app.repository.restoreBackupSnapshot(snapshot, app.mediaStore) },
+                                        restoreAccounts = { AccountBackup.restoreAccounts(context, snapshot.accounts) },
+                                        reloadContactNames = { app.contactNames.reload() },
+                                        startSignal = { app.signalTransport.start() },
+                                        startInstagram = { app.instagramTransport.start() },
+                                        isImessageInitialized = { app.imessageTransport.isNativeInitialized() },
+                                        startImessage = { app.imessageTransport.start() },
+                                    )
                                 }
                             }
                             backupBusy = false
-                            result.onSuccess { (c, m, restartImessage) ->
-                                val suffix = if (restartImessage) " Restart Relay to reload iMessage." else ""
-                                snackbar.showSnackbar("Restored $c conversations, $m messages.$suffix")
+                            result.onSuccess { restored ->
+                                val suffix = if (restored.needsRestartForImessage) {
+                                    " Restart Relay to reload iMessage."
+                                } else ""
+                                snackbar.showSnackbar(
+                                    "Restored ${restored.conversations} conversations, ${restored.messages} messages.$suffix"
+                                )
                             }.onFailure { e ->
                                 snackbar.showSnackbar(e.message ?: "Restore failed")
                             }
@@ -488,6 +493,77 @@ private fun TransportRow(
             TextButton(onClick = action) {
                 Text(actionLabel, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
             }
+        }
+    }
+}
+
+internal data class RestoreResult(
+    val conversations: Int,
+    val messages: Int,
+    val needsRestartForImessage: Boolean,
+)
+
+/**
+ * Replace the local store and linked accounts from a backup snapshot. Any transport stopped
+ * before the replace is restarted in a `NonCancellable` `finally` block if the restore fails.
+ */
+internal suspend fun performBackupRestore(
+    hasSignal: Boolean,
+    hasInstagram: Boolean,
+    hasImessage: Boolean,
+    hasAnyAccounts: Boolean,
+    hasContactNames: Boolean,
+    conversationsCount: Int,
+    messagesCount: Int,
+    stopSignal: () -> Unit,
+    stopInstagram: () -> Unit,
+    restoreDb: suspend () -> Unit,
+    restoreAccounts: () -> Unit,
+    reloadContactNames: () -> Unit,
+    startSignal: suspend () -> Unit,
+    startInstagram: suspend () -> Unit,
+    isImessageInitialized: () -> Boolean,
+    startImessage: suspend () -> Unit,
+): RestoreResult {
+    var signalStopped = false
+    var instagramStopped = false
+    var signalStartAttempted = false
+    var instagramStartAttempted = false
+    try {
+        if (hasSignal) {
+            stopSignal()
+            signalStopped = true
+        }
+        if (hasInstagram) {
+            stopInstagram()
+            instagramStopped = true
+        }
+        restoreDb()
+        var needsRestartForImessage = false
+        if (hasAnyAccounts) {
+            restoreAccounts()
+            if (hasContactNames) reloadContactNames()
+            if (hasSignal) {
+                signalStartAttempted = true
+                startSignal()
+            }
+            if (hasInstagram) {
+                instagramStartAttempted = true
+                startInstagram()
+            }
+            if (hasImessage) {
+                if (isImessageInitialized()) {
+                    needsRestartForImessage = true
+                } else {
+                    startImessage()
+                }
+            }
+        }
+        return RestoreResult(conversationsCount, messagesCount, needsRestartForImessage)
+    } finally {
+        withContext(NonCancellable) {
+            if (signalStopped && !signalStartAttempted) runCatching { startSignal() }
+            if (instagramStopped && !instagramStartAttempted) runCatching { startInstagram() }
         }
     }
 }
