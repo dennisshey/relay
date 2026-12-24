@@ -72,6 +72,12 @@ data class ConversationEntity(
      * keeps the thread together when the member list changes.
      */
     val groupId: String? = null,
+    /** Archived out of Primary/Secondary; viewable and reversible from Archived. */
+    val archived: Boolean = false,
+    /** Pinned to the top of its inbox category. */
+    val pinned: Boolean = false,
+    /** Blocked: new messages and reactions from this conversation do not notify. */
+    val blocked: Boolean = false,
 )
 
 /**
@@ -143,19 +149,61 @@ data class LinkPreviewEntity(
     val failed: Boolean = false,
 )
 
+/** One matching message row returned by inbox search, for jumping directly to that message. */
+data class MessageSearchHit(
+    val id: Long,
+    val conversationId: Long,
+    val body: String,
+    val timestamp: Long,
+)
+
+/**
+ * Whether a notification for [convo] should be silenced. Blocking always wins, even over group
+ * @mentions.
+ */
+fun ConversationEntity.shouldSilenceNotification(
+    isGroup: Boolean,
+    aimedAtMe: Boolean = false,
+    silenceSecondaryDirect: Boolean = false,
+): Boolean = when {
+    blocked -> true
+    isGroup && aimedAtMe -> false
+    muted -> true
+    category == InboxCategory.SECONDARY && (isGroup || silenceSecondaryDirect) -> true
+    else -> false
+}
+
 @Dao
 interface LinkPreviewDao {
     @Query("SELECT * FROM link_previews WHERE url = :url")
     suspend fun get(url: String): LinkPreviewEntity?
 
+    @Query("SELECT * FROM link_previews")
+    suspend fun allSnapshot(): List<LinkPreviewEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(preview: LinkPreviewEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(previews: List<LinkPreviewEntity>)
+
+    @Query("DELETE FROM link_previews")
+    suspend fun deleteAll()
 }
 
 @Dao
 interface ConversationDao {
-    @Query("SELECT * FROM conversations WHERE hidden = 0 ORDER BY lastMessageAt DESC")
+    @Query("SELECT * FROM conversations WHERE hidden = 0 AND archived = 0 ORDER BY pinned DESC, lastMessageAt DESC")
     fun all(): Flow<List<ConversationEntity>>
+
+    @Query("SELECT * FROM conversations WHERE hidden = 0 AND archived = 1 ORDER BY lastMessageAt DESC")
+    fun archived(): Flow<List<ConversationEntity>>
+
+    @Query("SELECT * FROM conversations WHERE hidden = 0 ORDER BY pinned DESC, lastMessageAt DESC")
+    fun allNonHidden(): Flow<List<ConversationEntity>>
+
+    @Query("SELECT * FROM conversations")
+    suspend fun allSnapshot(): List<ConversationEntity>
 
     @Query("SELECT * FROM conversations WHERE hidden = 0")
     suspend fun allList(): List<ConversationEntity>
@@ -202,8 +250,23 @@ interface ConversationDao {
     @Query("UPDATE conversations SET muted = :muted WHERE id = :id")
     suspend fun setMuted(id: Long, muted: Boolean)
 
+    @Query("UPDATE conversations SET archived = :archived WHERE id = :id")
+    suspend fun setArchived(id: Long, archived: Boolean)
+
+    @Query("UPDATE conversations SET pinned = :pinned WHERE id = :id")
+    suspend fun setPinned(id: Long, pinned: Boolean)
+
+    @Query("UPDATE conversations SET blocked = :blocked WHERE id = :id")
+    suspend fun setBlocked(id: Long, blocked: Boolean)
+
     @Query("UPDATE conversations SET draft = :draft WHERE id = :id")
     suspend fun setDraft(id: Long, draft: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(items: List<ConversationEntity>)
+
+    @Query("DELETE FROM conversations")
+    suspend fun deleteAll()
 
     @Query("UPDATE conversations SET lastTransportId = :transportId WHERE id = :id")
     suspend fun setLastTransport(id: Long, transportId: String)
@@ -234,6 +297,9 @@ interface ConversationDao {
 interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC, id ASC")
     fun forConversation(conversationId: Long): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp DESC, id DESC LIMIT :limit")
+    suspend fun recentForConversation(conversationId: Long, limit: Int = 200): List<MessageEntity>
 
     /**
      * The most recent [limit] messages, returned oldest-first for display. A growing window: the
@@ -336,9 +402,46 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun byId(id: Long): MessageEntity?
 
-    /** Conversations containing a message whose body matches [q] — content search for the inbox. */
-    @Query("SELECT DISTINCT conversationId FROM messages WHERE body LIKE '%' || :q || '%'")
+    /** Conversations containing a message whose body matches [q] (escaped with '\'). */
+    @Query("SELECT DISTINCT conversationId FROM messages WHERE body LIKE '%' || :q || '%' ESCAPE '\\'")
     suspend fun conversationIdsMatching(q: String): List<Long>
+
+    /** Messages matching [q], newest first, so inbox search can jump straight to the hit. */
+    @Query(
+        "SELECT id, conversationId, body, timestamp FROM messages " +
+            "WHERE body LIKE '%' || :q || '%' ESCAPE '\\' ORDER BY timestamp DESC, id DESC"
+    )
+    suspend fun searchHits(q: String): List<MessageSearchHit>
+
+    /** Matching message ids in a single conversation, oldest first, for in-thread search. */
+    @Query(
+        "SELECT id FROM messages WHERE conversationId = :conversationId " +
+            "AND body LIKE '%' || :q || '%' ESCAPE '\\' ORDER BY timestamp ASC, id ASC"
+    )
+    suspend fun searchIdsInConversation(conversationId: Long, q: String): List<Long>
+
+    /** How many messages sit at or after (timestamp, messageId), for sizing the paged window. */
+    @Query(
+        "SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId AND " +
+            "(timestamp > :timestamp OR (timestamp = :timestamp AND id >= :messageId))"
+    )
+    suspend fun countFromMessage(conversationId: Long, timestamp: Long, messageId: Long): Int
+
+    /** Photos, videos, audio, and files stored for [conversationId], newest first. */
+    @Query(
+        "SELECT * FROM messages WHERE conversationId = :conversationId " +
+            "AND (mediaPath IS NOT NULL OR mediaUrl IS NOT NULL) ORDER BY timestamp DESC, id DESC"
+    )
+    fun mediaForConversation(conversationId: Long): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages")
+    suspend fun allSnapshot(): List<MessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(items: List<MessageEntity>)
+
+    @Query("DELETE FROM messages")
+    suspend fun deleteAll()
 
     /** Distinct ACIs of people seen in your Signal group chats — to start a 1:1 with a member. */
     @Query(
@@ -380,13 +483,23 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE transportId = :transportId AND externalId = :externalId")
     suspend fun deleteByExternal(transportId: String, externalId: String)
 
+    @Query(
+        "DELETE FROM messages WHERE transportId = :transportId " +
+            "AND (externalId = :baseExternalId OR externalId LIKE :escapedBase || '#%' ESCAPE '\\')"
+    )
+    suspend fun deleteByExternalWithAttachments(
+        transportId: String,
+        baseExternalId: String,
+        escapedBase: String,
+    )
+
     @Query("DELETE FROM messages WHERE transportId = :transportId")
     suspend fun deleteTransport(transportId: String)
 }
 
 @Database(
     entities = [ConversationEntity::class, MessageEntity::class, LinkPreviewEntity::class],
-    version = 12,
+    version = 13,
     exportSchema = false
 )
 abstract class AviaryDatabase : RoomDatabase() {
@@ -476,6 +589,25 @@ internal fun addFirstAttemptAtColumn(columns: Set<String>, exec: (String) -> Uni
 val MIGRATION_11_12 = object : androidx.room.migration.Migration(11, 12) {
     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
         addFirstAttemptAtColumn(db.columnsOf("messages"), db::execSQL)
+    }
+}
+
+internal val ADD_CONVERSATION_FLAGS_SQL = listOf(
+    "archived" to "ALTER TABLE `conversations` ADD COLUMN `archived` INTEGER NOT NULL DEFAULT 0",
+    "pinned" to "ALTER TABLE `conversations` ADD COLUMN `pinned` INTEGER NOT NULL DEFAULT 0",
+    "blocked" to "ALTER TABLE `conversations` ADD COLUMN `blocked` INTEGER NOT NULL DEFAULT 0",
+)
+
+internal fun addConversationFlagColumns(columns: Set<String>, exec: (String) -> Unit) {
+    for ((name, sql) in ADD_CONVERSATION_FLAGS_SQL) {
+        if (name !in columns) exec(sql)
+    }
+}
+
+/** v13 adds per-conversation archive, pin, and block flags. */
+val MIGRATION_12_13 = object : androidx.room.migration.Migration(12, 13) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        addConversationFlagColumns(db.columnsOf("conversations"), db::execSQL)
     }
 }
 

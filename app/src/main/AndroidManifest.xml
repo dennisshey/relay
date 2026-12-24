@@ -16,6 +16,14 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Android 11+ package visibility for same-phone Signal linking (sgnl://linkdevice). -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="sgnl" android:host="linkdevice" />
+        </intent>
+    </queries>
+
     <application
         android:name=".RelayApp"
         android:label="@string/app_name"
@@ -75,6 +83,11 @@
         <!-- Result of a platform MMS send -->
         <receiver
             android:name=".transport.sms.MmsSentReceiver"
+            android:exported="false" />
+
+        <!-- Result of a platform SMS send / delivery report -->
+        <receiver
+            android:name=".transport.sms.SmsStatusReceiver"
             android:exported="false" />
 
         <!-- Notification inline Reply / Mark-As-Read actions -->

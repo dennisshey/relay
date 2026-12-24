@@ -9,6 +9,7 @@ import com.sidephone.aviary.data.MessageEntity
 import com.sidephone.aviary.data.MessageStatus
 import com.sidephone.aviary.data.Protocol
 import com.sidephone.aviary.data.UnifiedRepository
+import com.sidephone.aviary.data.shouldSilenceNotification
 import com.sidephone.aviary.imessage.ImessageNative
 import com.sidephone.aviary.transport.MessageTransport
 import com.sidephone.aviary.transport.ReachabilityAware
@@ -105,7 +106,7 @@ class IMessageTransport(
                 if (res != null && res.optBoolean("ok")) {
                     return res.optBoolean("reachable").also { reachCache[handle] = it }
                 }
-                Log.w(TAG, "reachability lookup for $handle failed: ${res?.optString("error")}")
+                Log.w(TAG, "reachability lookup failed: ${res?.optString("error")}")
             }
             if (i < attempts - 1) delay(700L * (i + 1))
         }
@@ -150,6 +151,10 @@ class IMessageTransport(
     /** The saved Mac hardware config, if one was already entered (so the UI can reuse it). */
     fun savedMacConfig(): String = prefs.getString(KEY_CONFIG, "").orEmpty()
 
+    fun isRegistered(): Boolean = prefs.getBoolean(KEY_REGISTERED, false)
+
+    fun isNativeInitialized(): Boolean = initialized
+
     /**
      * Nuke the native iMessage state — the push keypair, keystore keys, IDS registration and cached
      * identity — for a clean re-setup. Needed when the saved state is a legacy/partial format or the
@@ -181,9 +186,8 @@ class IMessageTransport(
                 is InitResult.Error -> return@withContext fail(init.message).let { Result.failure(Exception(init.message)) }
                 else -> {}
             }
-            val rawLogin = ImessageNative.nativeLogin(email, password)
-            Log.i(TAG, "nativeLogin => $rawLogin")
-            val res = json(rawLogin)
+            val res = json(ImessageNative.nativeLogin(email, password))
+            Log.i(TAG, "nativeLogin ok=${res.optBoolean("ok")} state=${res.optString("state")}")
             if (!res.optBoolean("ok")) return@withContext fail(res.optString("error")).let {
                 Result.failure(Exception(res.optString("error")))
             }
@@ -199,9 +203,8 @@ class IMessageTransport(
         }
 
     suspend fun submit2fa(code: String): Result<SetupState> = withContext(Dispatchers.IO) {
-        val raw = ImessageNative.nativeSubmit2fa(code)
-        Log.i(TAG, "nativeSubmit2fa => $raw")
-        val res = json(raw)
+        val res = json(ImessageNative.nativeSubmit2fa(code))
+        Log.i(TAG, "nativeSubmit2fa ok=${res.optBoolean("ok")} state=${res.optString("state")}")
         if (!res.optBoolean("ok")) return@withContext fail(res.optString("error")).let {
             Result.failure(Exception(res.optString("error")))
         }
@@ -245,7 +248,8 @@ class IMessageTransport(
                     status = MessageStatus.PENDING,
                     replyToExternalId = replyGuid,
                     replyToPreview = replyTo?.let { it.body.ifBlank { null } },
-                )
+                ),
+                expectedConversation = conversation,
             )
             val shareTo = profileRecipients(conversation)
             val participants = participantsJson(conversation, shareProfile = shareTo.isNotEmpty())
@@ -407,7 +411,7 @@ class IMessageTransport(
             current?.optString("record") == profile.optString("record") &&
                 current.optString("key") == profile.optString("key") -> return
             else -> {
-                Log.i(TAG, "learned Name and Photo keys ($how) record=${profile.optString("record")}")
+                Log.i(TAG, "learned Name and Photo keys ($how)")
                 prefs.edit().putString(KEY_MY_PROFILE, profile.toString()).apply()
             }
         }
@@ -420,8 +424,8 @@ class IMessageTransport(
         if (stored != null) {
             runCatching { ImessageNative.nativeSetProfile(stored) }
         } else {
-            val res = runCatching { ImessageNative.nativeRequestProfile() }.getOrNull()
-            Log.i(TAG, "requested Name and Photo keys from own devices: $res")
+            val ok = runCatching { json(ImessageNative.nativeRequestProfile()).optBoolean("ok") }.getOrDefault(false)
+            Log.i(TAG, "requested Name and Photo keys from own devices ok=$ok")
         }
     }
 
@@ -629,7 +633,8 @@ class IMessageTransport(
                 status = MessageStatus.PENDING,
                 mediaPath = localPath,
                 mediaType = mime,
-            )
+            ),
+            expectedConversation = conversation,
         )
         try {
             val shareTo = profileRecipients(conversation)
@@ -702,7 +707,6 @@ class IMessageTransport(
     private fun startPolling() {
         if (pollJob?.isActive == true) return
         pollJob = scope.launch(Dispatchers.IO) {
-            Log.i(TAG, "iMessage handles: ${ImessageNative.nativeHandles()}")
             // One-time cleanup: collapse duplicate threads that resolve to the same contact
             // (e.g. a person reached by both email and phone) into a single contact-keyed thread.
             runCatching { mergeDuplicateContactThreads() }
@@ -721,8 +725,10 @@ class IMessageTransport(
             // exercised at registration, so a regression there would otherwise stay hidden
             // until a re-register failed. Runs once per install, then never again.
             if (!prefs.getBoolean(KEY_NAC_CHECKED, false)) {
-                runCatching { Log.i(TAG, "nativeTestNac => ${ImessageNative.nativeTestNac()}") }
-                    .onFailure { Log.e(TAG, "nac self-test", it) }
+                runCatching {
+                    val ok = json(ImessageNative.nativeTestNac()).optBoolean("ok")
+                    Log.i(TAG, "nativeTestNac ok=$ok")
+                }.onFailure { Log.e(TAG, "nac self-test", it) }
                 prefs.edit().putBoolean(KEY_NAC_CHECKED, true).apply()
             }
             // One-time repair: drop the contact photo earlier builds saved as a group thread's
@@ -739,7 +745,6 @@ class IMessageTransport(
                     val res = json(ImessageNative.nativePoll(30_000))
                     if (res.optBoolean("ok")) {
                         if (!res.optBoolean("empty", true)) {
-                            Log.i(TAG, "poll msg: $res")
                             handleIncoming(res)
                         }
                     } else {
@@ -860,10 +865,10 @@ class IMessageTransport(
             if (raw != null) {
                 val existing = repo.conversationByExternal(id, convoKey)
                 if (existing == null) {
-                    Log.i(TAG, "rekey raw thread ${raw.id} ('$chat') -> '$convoKey'")
+                    Log.i(TAG, "rekey raw thread ${raw.id}")
                     repo.setConversationExternalId(raw.id, convoKey)
                 } else if (existing.id != raw.id) {
-                    Log.i(TAG, "fold raw thread ${raw.id} ('$chat') into ${existing.id} ('$convoKey')")
+                    Log.i(TAG, "fold raw thread ${raw.id} into ${existing.id}")
                     repo.mergeConversations(existing.id, raw.id)
                 }
             }
@@ -880,11 +885,11 @@ class IMessageTransport(
         val natural = if (byGroupId != null) {
             val byKey = repo.conversationByExternal(id, convoKey)
             if (byKey != null && byKey.id != byGroupId.id) {
-                Log.i(TAG, "fold group thread ${byKey.id} ('$convoKey') into ${byGroupId.id} (gid $incomingGroupId)")
+                Log.i(TAG, "fold group thread ${byKey.id} into ${byGroupId.id}")
                 repo.mergeConversations(byGroupId.id, byKey.id)
             }
             if (byGroupId.externalId != convoKey) {
-                Log.i(TAG, "group ${byGroupId.id} membership changed: '${byGroupId.externalId}' -> '$convoKey'")
+                Log.i(TAG, "group ${byGroupId.id} membership changed")
                 repo.setConversationExternalId(byGroupId.id, convoKey)
             }
             repo.getConversation(byGroupId.id) ?: byGroupId
@@ -951,7 +956,7 @@ class IMessageTransport(
         // we find its row sitting somewhere else, move it home. recordMessage below then no-ops on
         // the duplicate, so nothing is counted or notified twice.
         if (groupKey != null && guid != null && repo.relocateMessage(id, guid, convo.id)) {
-            Log.i(TAG, "relocated $guid into group thread ${convo.id} ('$groupKey')")
+            Log.i(TAG, "relocated message into group thread ${convo.id}")
         }
         val replyTo = msg.optStringOrNull("reply_to")
         val replyPreview = replyTo?.let { repo.bodyForExternal(id, it) }
@@ -964,7 +969,7 @@ class IMessageTransport(
                 m?.startsWith("video/") != true && com.sidephone.aviary.data.CafAudio.isCaf(java.io.File(mediaPath))
             ) "audio/x-caf" else m
         }
-        val rowId = repo.recordMessage(
+        val stored = repo.recordMessageWithConversation(
             MessageEntity(
                 conversationId = convo.id,
                 transportId = id,
@@ -978,28 +983,29 @@ class IMessageTransport(
                 replyToPreview = replyPreview,
                 mediaPath = mediaPath,
                 mediaType = mediaMime,
-            )
+            ),
+            expectedConversation = convo,
         )
-        if (rowId > 0 && !fromMe) {
+        if (stored is com.sidephone.aviary.data.RecordMessageOutcome.Inserted && !fromMe) {
+            val targetConvo = stored.conversation
             val isGroup = groupKey != null
             val mentioned = msg.optBoolean("mentioned", false)
             // Secondary groups notify only when you're @mentioned; secondary 1:1 threads still
             // notify for every message; primary always notifies.
-            val muted = convo.muted ||
-                (convo.category == InboxCategory.SECONDARY && isGroup && !mentioned)
+            val muted = targetConvo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = mentioned)
             val senderName = if (isGroup) (resolveContact(sender).first ?: cleanHandle(sender)) else desiredTitle
             // Cache the member's name so the group bubble labels them by name, not a raw handle.
             if (isGroup) resolveContact(sender).first?.let {
                 (context as? com.sidephone.aviary.RelayApp)?.contactNames?.put(cleanHandle(sender), it)
             }
             com.sidephone.aviary.data.Notifier.post(
-                context, convo.id,
+                context, targetConvo.id,
                 sender = senderName,
                 body = text.ifBlank { "📎 Attachment" },
                 avatarPath = avatarStore.path(avatarKey),
                 timestamp = timestamp,
                 isGroup = isGroup,
-                groupTitle = (cvName ?: convo.groupName)?.takeIf { it.isNotBlank() } ?: convo.title,
+                groupTitle = (cvName ?: targetConvo.groupName)?.takeIf { it.isNotBlank() } ?: targetConvo.title,
                 muted = muted,
             )
         }
@@ -1024,7 +1030,7 @@ class IMessageTransport(
             timestamp = if (timestamp > 0) timestamp else System.currentTimeMillis(),
             isGroup = isGroup,
             groupTitle = convo.groupName?.takeIf { it.isNotBlank() } ?: convo.title,
-            muted = convo.muted || convo.category == InboxCategory.SECONDARY,
+            muted = convo.shouldSilenceNotification(isGroup = isGroup, silenceSecondaryDirect = true),
         )
     }
 
@@ -1236,7 +1242,7 @@ class IMessageTransport(
             val target = group.firstOrNull { it.externalId == key }
                 ?: group.maxByOrNull { it.lastMessageAt } ?: continue
             for (c in group) if (c.id != target.id) {
-                Log.i(TAG, "merging convo ${c.id} ('${c.externalId}') into ${target.id} ('$key')")
+                Log.i(TAG, "merging convo ${c.id} into ${target.id}")
                 repo.mergeConversations(target.id, c.id)
             }
             if (target.externalId != key) repo.setConversationExternalId(target.id, key)
@@ -1258,8 +1264,10 @@ class IMessageTransport(
             val res = json(ImessageNative.nativeInit(macConfig, libDir, configDir))
             initialized = res.optBoolean("ok")
             if (initialized) {
-                try { Log.i(TAG, "nativeTestAnisette => ${ImessageNative.nativeTestAnisette()}") }
-                catch (t: Throwable) { Log.e(TAG, "anisette test", t) }
+                try {
+                    val ok = json(ImessageNative.nativeTestAnisette()).optBoolean("ok")
+                    Log.i(TAG, "nativeTestAnisette ok=$ok")
+                } catch (t: Throwable) { Log.e(TAG, "anisette test", t) }
             }
             when {
                 !res.optBoolean("ok") -> InitResult.Error(res.optString("error"))

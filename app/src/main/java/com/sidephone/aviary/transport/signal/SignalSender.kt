@@ -75,6 +75,46 @@ class SignalSender(
             syncSentEdit(edit, ts, null)
         }
 
+    /** Retract (delete for everyone) an already-sent 1:1 message via DataMessage.delete (field 17). */
+    fun sendDeleteDirect(
+        recipientAci: String, targetTimestamp: Long, ts: Long,
+    ): Result<Unit> =
+        runCatching {
+            val dm = deleteDataMessage(targetTimestamp, ts, null)
+            sendContent(recipientAci, content(dm), ts, null).getOrThrow()
+            syncSent(dm, ts, recipientAci)
+        }
+
+    /** Retract (delete for everyone) an already-sent group message via DataMessage.delete (field 17). */
+    fun sendDeleteGroup(
+        masterKey: ByteArray, group: SignalGroups.Info, targetTimestamp: Long, ts: Long,
+    ): Result<Unit> =
+        runCatching {
+            val groupContext = MiniProto.Writer().bytes(1, masterKey)
+                .varint(2, group.revision.toLong()).toByteArray()
+            val dm = deleteDataMessage(targetTimestamp, ts, groupContext)
+            val padded = content(dm)
+            sendGroupContent(masterKey, group, ts, "delete") { padded }
+            syncSent(dm, ts, null)
+        }
+
+    /** Announce a newly created GroupV2 to its members and our own linked devices. */
+    fun sendGroupCreateNotice(
+        masterKey: ByteArray, group: SignalGroups.Info, ts: Long,
+    ): Result<Unit> =
+        runCatching {
+            val groupContext = MiniProto.Writer().bytes(1, masterKey)
+                .varint(2, group.revision.toLong()).toByteArray()
+            val dm = MiniProto.Writer()
+                .also { w -> account.profileKey?.let { w.bytes(6, it) } }
+                .varint(7, ts)
+                .bytes(15, groupContext)
+                .toByteArray()
+            val padded = content(dm)
+            sendGroupContent(masterKey, group, ts, "group-create") { padded }
+            syncSent(dm, ts, null)
+        }
+
     /** Send a group message to every member with the given timestamp. */
     fun sendGroup(
         masterKey: ByteArray, group: SignalGroups.Info, body: String, ts: Long, quote: Quote? = null,
@@ -268,7 +308,7 @@ class SignalSender(
             val text = resp.body?.string().orEmpty()
             check(resp.isSuccessful) { "retry receipt HTTP ${resp.code}: $text" }
         }
-        Log.i(TAG, "sent retry receipt to $senderAci.$senderDevice for ts=$originalTimestamp")
+        Log.i(TAG, "sent retry receipt for ts=$originalTimestamp")
     }
 
     /** Encrypt one padded Content for each of a recipient's devices and post it. */
@@ -556,5 +596,19 @@ class SignalSender(
     companion object {
         private const val TAG = "SignalSender"
         private val JSON = "application/json".toMediaType()
+
+        /** DataMessage carrying only a RemoteDelete (DataMessage.delete = 17, Delete.targetSentTimestamp = 1). */
+        internal fun deleteDataMessage(
+            targetTs: Long,
+            ts: Long,
+            groupContext: ByteArray?,
+        ): ByteArray {
+            val delete = MiniProto.Writer().varint(1, targetTs).toByteArray()
+            return MiniProto.Writer()
+                .varint(7, ts)
+                .bytes(17, delete)
+                .also { if (groupContext != null) it.bytes(15, groupContext) }
+                .toByteArray()
+        }
     }
 }

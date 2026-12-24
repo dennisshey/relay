@@ -27,6 +27,8 @@ object Notifier {
     private data class Line(val text: String, val ts: Long, val person: Person)
     // Per-conversation recent messages, so we can rebuild the style with icons intact.
     private val history = java.util.concurrent.ConcurrentHashMap<Long, MutableList<Line>>()
+    // Last posted notification per conversation, so a failed inline reply can re-post quietly.
+    private val lastPosted = java.util.concurrent.ConcurrentHashMap<Long, android.app.Notification>()
 
     /**
      * Someone reacted to one of YOUR messages. Rendered as another line in the conversation's
@@ -177,14 +179,26 @@ object Notifier {
             .addAction(markReadAction)
             .addAction(replyAction)
             .build()
+        lastPosted[conversationId] = notification
         runCatching {
             NotificationManagerCompat.from(context).notify(conversationId.toInt(), notification)
+        }
+    }
+
+    /** Re-post the current notification silently (e.g. after a failed inline reply) so Android
+     *  clears the RemoteInput spinner and leaves the notification visible for retry. */
+    fun repost(context: Context, conversationId: Long) {
+        val existing = lastPosted[conversationId] ?: return
+        existing.flags = existing.flags or android.app.Notification.FLAG_ONLY_ALERT_ONCE
+        runCatching {
+            NotificationManagerCompat.from(context).notify(conversationId.toInt(), existing)
         }
     }
 
     /** Clear a conversation's notification (called when it's opened / marked read). */
     fun cancel(context: Context, conversationId: Long) {
         history.remove(conversationId)
+        lastPosted.remove(conversationId)
         runCatching {
             NotificationManagerCompat.from(context).cancel(conversationId.toInt())
         }

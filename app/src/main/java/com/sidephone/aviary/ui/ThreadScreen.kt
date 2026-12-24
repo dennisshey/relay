@@ -2,6 +2,7 @@ package com.sidephone.aviary.ui
 
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,17 +29,19 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -64,6 +68,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.Modifier
@@ -89,7 +94,11 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.sidephone.aviary.RelayApp
 import com.sidephone.aviary.data.ConversationEntity
 import com.sidephone.aviary.data.MessageEntity
@@ -106,7 +115,14 @@ private const val PAGE_SIZE = 50
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpenThread: (Long) -> Unit = {}) {
+fun ThreadScreen(
+    app: RelayApp,
+    conversationId: Long,
+    focusMessageId: Long = -1L,
+    onBack: () -> Unit,
+    onOpenThread: (Long) -> Unit = {},
+    onOpenMedia: () -> Unit = {},
+) {
     val convo by app.repository.conversation(conversationId).collectAsState(initial = null)
     // Growing window: open with a small page, load older history as the user scrolls to the top.
     var pageLimit by remember(conversationId) { mutableStateOf(PAGE_SIZE) }
@@ -124,6 +140,8 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
         androidx.compose.runtime.mutableStateListOf<com.sidephone.aviary.transport.signal.SignalTransport.Mention>()
     }
     var draftSeeded by remember(conversationId) { mutableStateOf(false) }
+    val latestDraft by androidx.compose.runtime.rememberUpdatedState(draft)
+    val latestDraftSeeded by androidx.compose.runtime.rememberUpdatedState(draftSeeded)
     // Seed the composer from the persisted draft once, then keep it saved (debounced) so it
     // survives leaving the thread or the process being killed.
     LaunchedEffect(convo?.id) {
@@ -137,9 +155,64 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
         kotlinx.coroutines.delay(500)
         app.repository.setDraft(conversationId, draft)
     }
+    androidx.compose.runtime.DisposableEffect(conversationId) {
+        onDispose {
+            if (latestDraftSeeded) {
+                app.appScope.launch { app.repository.setDraft(conversationId, latestDraft) }
+            }
+        }
+    }
     var replyingTo by remember { mutableStateOf<MessageEntity?>(null) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var forwarding by remember { mutableStateOf<MessageEntity?>(null) }
+    var pendingDeleteMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var pendingUnsendMessage by remember { mutableStateOf<MessageEntity?>(null) }
+
+    // Search jump + brief highlight (from inbox search) and in-thread search state.
+    var pendingJumpMessageId by remember(conversationId, focusMessageId) {
+        mutableStateOf(focusMessageId.takeIf { it > 0L })
+    }
+    var briefHighlightId by remember(conversationId) { mutableStateOf<Long?>(null) }
+    var threadSearchOpen by remember(conversationId) { mutableStateOf(false) }
+    var threadSearchQuery by remember(conversationId) { mutableStateOf("") }
+    var searchMatches by remember(conversationId) { mutableStateOf<List<Long>>(emptyList()) }
+    var searchMatchIndex by remember(conversationId) { mutableStateOf(-1) }
+    var initialScrollDone by remember(conversationId) { mutableStateOf(false) }
+
+    // Expand pageLimit when jumping to a message older than the currently loaded page.
+    LaunchedEffect(conversationId, pendingJumpMessageId) {
+        val targetId = pendingJumpMessageId ?: return@LaunchedEffect
+        val target = app.repository.message(targetId) ?: return@LaunchedEffect
+        val needed = app.repository.countMessagesFrom(conversationId, target) + 10
+        if (needed > pageLimit) pageLimit = needed
+    }
+    LaunchedEffect(messages, pendingJumpMessageId) {
+        val targetId = pendingJumpMessageId ?: return@LaunchedEffect
+        val idx = messages.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            listState.scrollToItem(idx)
+            pendingJumpMessageId = null
+            initialScrollDone = true
+            briefHighlightId = targetId
+            kotlinx.coroutines.delay(1800)
+            if (briefHighlightId == targetId) briefHighlightId = null
+        }
+    }
+    // In-thread search query execution.
+    LaunchedEffect(conversationId, threadSearchOpen, threadSearchQuery) {
+        if (!threadSearchOpen || threadSearchQuery.isBlank()) {
+            searchMatches = emptyList()
+            searchMatchIndex = -1
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(150)
+        val ids = runCatching {
+            app.repository.searchMessageIdsInConversation(conversationId, threadSearchQuery.trim())
+        }.getOrDefault(emptyList())
+        searchMatches = ids
+        searchMatchIndex = if (ids.isNotEmpty()) ids.lastIndex else -1
+        ids.lastOrNull()?.let { pendingJumpMessageId = it }
+    }
 
     // iMessage-style routing: which transport would a send use right now?
     val sendProtocol by produceState(initialValue = Protocol.SMS, convo) {
@@ -199,9 +272,12 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
         val typing = draft.isNotBlank() && threadVisible
         convo?.let { c -> runCatching { app.transports.byId(c.transportId)?.sendTyping(c, typing) } }
     }
-    // Jump to the newest message when the thread first opens.
+    // Jump to the newest message when the thread first opens (unless jumping to a search hit).
     LaunchedEffect(conversationId, messages.isNotEmpty()) {
-        if (messages.isNotEmpty()) listState.scrollToItem(messages.size - 1)
+        if (!initialScrollDone && messages.isNotEmpty() && pendingJumpMessageId == null) {
+            listState.scrollToItem(messages.size - 1)
+            initialScrollDone = true
+        }
     }
     // Grow the window when scrolled near the top and the current page is full (more may exist).
     val shouldLoadOlder by remember {
@@ -239,114 +315,251 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
     }
 
     val context = androidx.compose.ui.platform.LocalContext.current
-    fun sendPickedAttachment(uri: android.net.Uri) {
+    fun sendPickedAttachments(uris: List<android.net.Uri>) {
         val c = convo ?: return
+        if (uris.isEmpty()) return
         val caption = draft.trim()
         scope.launch {
-            try {
-                val (file, type, name) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    val type = context.contentResolver.getType(uri)
-                    val file = context.contentResolver.openInputStream(uri)?.use {
-                        com.sidephone.aviary.data.MediaStore(context).importStream(it, type)
-                    } ?: error("Couldn't open attachment")
-                    android.util.Log.i(
-                        "SignalAttachments",
-                        "stage=picked bytes=${file.length()} mime=${type ?: "unknown"}",
-                    )
-                    Triple(file, type, displayName(context, uri))
-                }
-                // The upload belongs to the app, not this composable's lifetime. Navigating
-                // away must not cancel the final status update and strand a PENDING row.
-                val result = app.appScope.async(kotlinx.coroutines.Dispatchers.IO) {
-                    app.router.resolve(c).sendMediaFile(c, file, type, name, caption)
-                }.await()
-                result.onFailure { snackbar.showSnackbar(it.message ?: "Couldn't send attachment") }
-                if (result.isSuccess && draft.trim() == caption) draft = ""
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Couldn't read attachment") }
+            val result = app.appScope.async(kotlinx.coroutines.Dispatchers.IO) {
+                val transport = app.router.resolve(c)
+                val store = com.sidephone.aviary.data.MediaStore(context)
+                sendAttachmentBatch(
+                    items = uris,
+                    labelFor = { uri -> displayName(context, uri) ?: "Attachment" },
+                    sendOne = { uri, isFirst ->
+                        val type = context.contentResolver.getType(uri)
+                        val name = displayName(context, uri)
+                        val file = context.contentResolver.openInputStream(uri)?.use {
+                            store.importStream(it, type)
+                        } ?: return@sendAttachmentBatch Result.failure(IllegalStateException("Couldn't open attachment"))
+                        android.util.Log.i(
+                            "SignalAttachments",
+                            "stage=picked bytes=${file.length()} mime=${type ?: "unknown"}",
+                        )
+                        transport.sendMediaFile(c, file, type, name, if (isFirst) caption else "")
+                    },
+                )
+            }.await()
+            if (result.any { it is BatchAttachmentOutcome.Sent } && draft.trim() == caption) {
+                draft = ""
+            }
+            formatBatchAttachmentFailures(result)?.let { message ->
+                snackbar.showSnackbar(
+                    message = message,
+                    duration = if (result.size > 1) {
+                        androidx.compose.material3.SnackbarDuration.Long
+                    } else {
+                        androidx.compose.material3.SnackbarDuration.Short
+                    },
+                )
+            }
         }
     }
     val pickMedia = rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) sendPickedAttachment(uri) }
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris -> if (uris.isNotEmpty()) sendPickedAttachments(uris) }
     val pickFile = rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.GetContent()
-    ) { uri -> if (uri != null) sendPickedAttachment(uri) }
+        androidx.activity.result.contract.ActivityResultContracts.GetMultipleContents()
+    ) { uris -> if (uris.isNotEmpty()) sendPickedAttachments(uris) }
     var attachMenuOpen by remember { mutableStateOf(false) }
+    var topMenuOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<String?>(null) }
+    val addable = convo?.takeIf {
+        !it.isGroup && (it.transportId == "sms" || it.transportId == "imessage")
+    }
+    val contactKnown by produceState(true, addable?.address) {
+        val addr = addable?.address ?: run { value = true; return@produceState }
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            isKnownContact(context, addr)
+        }
+    }
     // On this screen the on-screen keyboard leaves room for the composer and almost nothing else,
     // so the top bar gives its space to the conversation while it's up. Typing on the T9 keypad
     // keeps the bar: that keyboard costs no screen. Back still works either way — the first back
     // gesture closes the on-screen keyboard and the bar comes straight back.
     val keyboardUp = rememberOnScreenKeyboardVisible()
+    val compact = isCompactWidth()
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            if (!keyboardUp) TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
+            if (!keyboardUp) Column(
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).statusBarsPadding()
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(if (compact) 42.dp else 54.dp)
+                        .padding(
+                            start = if (compact) 1.dp else 2.dp,
+                            end = if (compact) 3.dp else 4.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.size(if (compact) 32.dp else 40.dp),
+                    ) {
                         Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
+                            Icons.Filled.ChevronLeft,
                             contentDescription = "Back",
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(if (compact) 24.dp else 30.dp),
                         )
                     }
-                },
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        convo?.let {
-                            val avatarPath = remember(it.externalId, it.lastMessageAt) {
-                                app.avatarStore.path(it.externalId)
-                            }
-                            ConversationAvatar(it, 30.dp, avatarPath)
+                    convo?.let {
+                        val avatarPath = remember(it.externalId, it.lastMessageAt) {
+                            app.avatarStore.path(it.externalId)
                         }
-                        Column(Modifier.padding(start = 10.dp)) {
-                            Text(convo?.displayTitle ?: "", style = MaterialTheme.typography.titleMedium)
+                        ConversationAvatar(it, if (compact) 26.dp else 34.dp, avatarPath)
+                    }
+                    Column(Modifier.weight(1f).padding(start = if (compact) 6.dp else 8.dp)) {
+                        Text(
+                            convo?.displayTitle ?: "",
+                            fontSize = if (compact) 14.sp else 18.sp,
+                            lineHeight = if (compact) 16.sp else 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier.size(if (compact) 5.dp else 6.dp)
+                                    .background(sendProtocol.color, CircleShape)
+                            )
+                            Spacer(Modifier.width(if (compact) 3.dp else 4.dp))
                             Text(
                                 sendProtocol.displayName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = sendProtocol.color
+                                fontSize = if (compact) 9.5.sp else 12.sp,
+                                lineHeight = if (compact) 11.sp else 14.sp,
+                                color = MaterialTheme.colorScheme.outline,
+                                maxLines = 1,
                             )
                         }
                     }
-                },
-                actions = {
-                    // Name a group. iMessage carries the name a group was given, but our native
-                    // layer doesn't surface it yet, so a group shows its member list until you name
-                    // it here — and once named it keeps that name through contact and member changes.
-                    convo?.takeIf { it.isGroup }?.let { g ->
-                        IconButton(onClick = { renaming = g.groupName.orEmpty() }) {
+                    Box {
+                        IconButton(
+                            onClick = { topMenuOpen = true },
+                            modifier = Modifier.size(if (compact) 32.dp else 38.dp),
+                        ) {
                             Icon(
-                                Icons.Filled.DriveFileRenameOutline,
-                                contentDescription = "Name this group",
+                                Icons.Filled.MoreVert,
+                                contentDescription = "More",
                                 tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(if (compact) 18.dp else 22.dp),
                             )
                         }
-                    }
-                    // Offer "add to contacts" for an unknown phone/email 1:1 (e.g. a new number that's
-                    // been texting you). Hidden once the address resolves to a saved contact.
-                    val addable = convo?.takeIf {
-                        !it.isGroup && (it.transportId == "sms" || it.transportId == "imessage")
-                    }
-                    if (addable != null) {
-                        val known by produceState(true, addable.address) {
-                            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                isKnownContact(context, addable.address)
+                        DropdownMenu(expanded = topMenuOpen, onDismissRequest = { topMenuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Search") },
+                                onClick = { topMenuOpen = false; threadSearchOpen = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Media") },
+                                onClick = { topMenuOpen = false; onOpenMedia() },
+                            )
+                            convo?.takeIf { it.isGroup }?.let { g ->
+                                DropdownMenuItem(
+                                    text = { Text("Group name") },
+                                    onClick = { topMenuOpen = false; renaming = g.groupName.orEmpty() },
+                                )
                             }
-                        }
-                        if (!known) IconButton(onClick = { addToContacts(context, addable.address) }) {
-                            Icon(
-                                Icons.Filled.PersonAdd,
-                                contentDescription = "Add to contacts",
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                            if (addable != null && !contactKnown) {
+                                DropdownMenuItem(
+                                    text = { Text("Add to contacts") },
+                                    onClick = { topMenuOpen = false; addToContacts(context, addable.address) },
+                                )
+                            }
+                            convo?.let { c ->
+                                if (!c.archived) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (c.pinned) "Unpin" else "Pin") },
+                                        onClick = {
+                                            topMenuOpen = false
+                                            scope.launch { app.repository.setPinned(c.id, !c.pinned) }
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text(if (c.archived) "Unarchive" else "Archive") },
+                                    onClick = {
+                                        topMenuOpen = false
+                                        scope.launch { app.repository.setArchived(c.id, !c.archived) }
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (c.blocked) "Unblock" else "Block") },
+                                    onClick = {
+                                        topMenuOpen = false
+                                        scope.launch { app.repository.setBlocked(c.id, !c.blocked) }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
-            )
+                HairlineDivider()
+                if (threadSearchOpen) {
+                    ThreadSearchBar(
+                        query = threadSearchQuery,
+                        onQueryChange = { threadSearchQuery = it },
+                        matchCount = searchMatches.size,
+                        matchIndex = searchMatchIndex,
+                        onPrev = {
+                            if (searchMatches.isNotEmpty()) {
+                                val next = (searchMatchIndex - 1 + searchMatches.size) % searchMatches.size
+                                searchMatchIndex = next
+                                pendingJumpMessageId = searchMatches[next]
+                            }
+                        },
+                        onNext = {
+                            if (searchMatches.isNotEmpty()) {
+                                val next = (searchMatchIndex + 1) % searchMatches.size
+                                searchMatchIndex = next
+                                pendingJumpMessageId = searchMatches[next]
+                            }
+                        },
+                        onClose = {
+                            threadSearchOpen = false
+                            threadSearchQuery = ""
+                            searchMatches = emptyList()
+                            searchMatchIndex = -1
+                        },
+                    )
+                }
+            }
         },
         snackbarHost = { SnackbarHost(snackbar) }
     ) { padding ->
+        pendingDeleteMessage?.let { msgToDelete ->
+            ConfirmDeleteDialog(
+                title = "Delete message?",
+                onConfirm = {
+                    val id = msgToDelete.id
+                    pendingDeleteMessage = null
+                    scope.launch { app.repository.deleteMessage(id) }
+                },
+                onDismiss = { pendingDeleteMessage = null },
+            )
+        }
+        pendingUnsendMessage?.let { msgToUnsend ->
+            ConfirmDeleteDialog(
+                title = "Unsend message?",
+                body = "This removes it for everyone in the chat.",
+                confirmLabel = "Unsend",
+                dismissLabel = "Cancel",
+                onConfirm = {
+                    pendingUnsendMessage = null
+                    scope.launch {
+                        app.transports.byId(msgToUnsend.transportId)
+                            ?.unsendMessage(convo ?: return@launch, msgToUnsend)
+                            ?.onFailure { e -> snackbar.showSnackbar(e.message ?: "Unsend failed") }
+                    }
+                },
+                onDismiss = { pendingUnsendMessage = null },
+            )
+        }
         renaming?.let { current ->
             var text by remember(current) { mutableStateOf(current) }
             AlertDialog(
@@ -396,7 +609,11 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                contentPadding = if (compact) {
+                    PaddingValues(horizontal = 9.dp, vertical = 6.dp)
+                } else {
+                    PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                },
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 val isGroup = convo?.isGroup == true
@@ -408,15 +625,32 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                         prev.sender != msg.sender || (msg.timestamp - prev.timestamp) > BLOCK_GAP_MS
                     val lastInBlock = next == null || next.outgoing != msg.outgoing ||
                         next.sender != msg.sender || (next.timestamp - msg.timestamp) > BLOCK_GAP_MS
-                    val separator = timeSeparator(prev, msg)
+                    val separator = timeSeparatorParts(prev, msg)
+                    val activeSearchId = searchMatches.getOrNull(searchMatchIndex)
+                    val highlighted = msg.id == briefHighlightId || (threadSearchOpen && msg.id == activeSearchId)
                     Column(Modifier.fillMaxWidth().animateItemPlacement()) {
                         if (separator != null) {
                             Text(
-                                separator,
-                                style = MaterialTheme.typography.labelSmall,
+                                buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                        )
+                                    ) {
+                                        append(separator.first)
+                                    }
+                                    append(" ")
+                                    append(separator.second)
+                                },
+                                fontSize = if (compact) 9.5.sp else 12.sp,
+                                lineHeight = if (compact) 12.sp else 16.sp,
                                 color = MaterialTheme.colorScheme.outline,
                                 textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                                modifier = Modifier.fillMaxWidth().padding(
+                                    top = if (compact) 6.dp else 12.dp,
+                                    bottom = if (compact) 4.dp else 6.dp,
+                                ),
                             )
                         }
                         // The quoted (replied-to) message, if it's loaded in this thread.
@@ -447,6 +681,7 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                             protocol = protocolOf(app, msg),
                             showReceipt = msg.id == lastReceiptId,
                             lastInBlock = lastInBlock,
+                            highlighted = highlighted,
                             senderLabel = if (isGroup && !msg.outgoing && newBlock)
                                 (app.contactNames.get(msg.sender)
                                     ?: if (msg.transportId == "signal") "Signal member"
@@ -471,23 +706,17 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                             canUnsend = msg.outgoing && msg.externalId != null &&
                                 app.transports.byId(msg.transportId)?.supportsUnsend == true,
                             onEdit = { editingMessage = msg; replyingTo = null; draft = msg.body },
-                            onUnsend = {
-                                scope.launch {
-                                    app.transports.byId(msg.transportId)
-                                        ?.unsendMessage(convo ?: return@launch, msg)
-                                        ?.onFailure { e -> snackbar.showSnackbar(e.message ?: "Unsend failed") }
-                                }
-                            },
+                            onUnsend = { pendingUnsendMessage = msg },
                             onReply = { replyingTo = msg },
                             onForward = { forwarding = msg },
-                            onReact = { emoji ->
+                            onReact = { emoji, add ->
                                 scope.launch {
                                     app.transports.byId(msg.transportId)
-                                        ?.sendReaction(convo ?: return@launch, msg, emoji, add = true)
+                                        ?.sendReaction(convo ?: return@launch, msg, emoji, add = add)
                                         ?.onFailure { e -> snackbar.showSnackbar(e.message ?: "Reaction failed") }
                                 }
                             },
-                            onDelete = { scope.launch { app.repository.deleteMessage(msg.id) } },
+                            onDelete = { pendingDeleteMessage = msg },
                             onRetry = {
                                 scope.launch {
                                     convo?.let { c ->
@@ -498,7 +727,10 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                                     }
                                 }
                             },
-                            topSpacing = if (separator == null && newBlock && index > 0) 8.dp else 0.dp,
+                            topSpacing = if (separator == null && newBlock && index > 0) {
+                                if (compact) 6.dp else 8.dp
+                            } else 0.dp,
+                            compact = compact,
                         )
                     }
                 }
@@ -544,6 +776,7 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                 draft = draft,
                 onDraftChange = { draft = it },
                 sendProtocol = sendProtocol,
+                compact = compact,
                 mentionCandidates = mentionCandidates,
                 onMentionInserted = { aci, token ->
                     draftMentions.add(com.sidephone.aviary.transport.signal.SignalTransport.Mention(aci, token))
@@ -567,6 +800,7 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                     replyingTo = null
                     editingMessage = null
                     scope.launch {
+                        app.repository.setDraft(conversationId, "")
                         val c = convo ?: return@launch
                         if (editing != null) {
                             app.transports.byId(editing.transportId)?.editMessage(c, editing, text)
@@ -632,7 +866,7 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(
-                                        target.title,
+                                        target.displayTitle,
                                         modifier = Modifier.fillMaxWidth(),
                                         textAlign = androidx.compose.ui.text.style.TextAlign.Start,
                                     )
@@ -648,7 +882,7 @@ fun ThreadScreen(app: RelayApp, conversationId: Long, onBack: () -> Unit, onOpen
 
 /** A voice-note bubble: play/pause an audio attachment from its local file. */
 @Composable
-private fun VoiceMessage(path: String, mime: String?, tint: Color) {
+internal fun VoiceMessage(path: String, mime: String?, tint: Color) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var playing by remember(path) { mutableStateOf(false) }
     var failed by remember(path) { mutableStateOf(false) }
@@ -694,7 +928,7 @@ private fun VoiceMessage(path: String, mime: String?, tint: Color) {
 }
 
 /** True if the file at [path] starts with a known image magic number (JPEG/PNG/GIF/WEBP/HEIC). */
-private fun isImageFile(path: String): Boolean = runCatching {
+internal fun isImageFile(path: String): Boolean = runCatching {
     java.io.File(path).inputStream().use { s ->
         val b = ByteArray(12)
         val n = s.read(b)
@@ -745,11 +979,11 @@ private fun imageMimeOf(path: String): String = runCatching {
 private val galleryHttp by lazy { okhttp3.OkHttpClient() }
 
 /**
- * Save a photo or video into the device gallery (Pictures/Messenger or Movies/Messenger) via
+ * Save a photo or video into the device gallery (Pictures/Relay or Movies/Relay) via
  * MediaStore — no permission on API 30+. [source] is a local file path or, for an Instagram
  * reel that we only stream, its remote URL (downloaded straight into the gallery entry).
  */
-private suspend fun saveToGallery(context: android.content.Context, source: String, video: Boolean) {
+internal suspend fun saveToGallery(context: android.content.Context, source: String, video: Boolean) {
     val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         runCatching {
             val remote = source.startsWith("http")
@@ -758,11 +992,11 @@ private suspend fun saveToGallery(context: android.content.Context, source: Stri
             val collection = if (video) android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             else android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val values = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "Messenger_${source.hashCode().toUInt()}.$ext")
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "Relay_${source.hashCode().toUInt()}.$ext")
                 put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(
                     android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
-                    if (video) "Movies/Messenger" else "Pictures/Messenger",
+                    if (video) "Movies/Relay" else "Pictures/Relay",
                 )
                 put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
             }
@@ -798,7 +1032,7 @@ private suspend fun saveToGallery(context: android.content.Context, source: Stri
 }
 
 /** Open a downloaded attachment (PDF, doc, etc.) in an external viewer via a FileProvider uri. */
-private fun openAttachment(context: android.content.Context, path: String, mime: String?) {
+internal fun openAttachment(context: android.content.Context, path: String, mime: String?) {
     runCatching {
         val uri = androidx.core.content.FileProvider.getUriForFile(
             context, "${context.packageName}.attachments", java.io.File(path),
@@ -941,7 +1175,7 @@ private fun openUrl(ctx: android.content.Context, url: String) {
     }
 }
 
-/** iMessage look: colored bubble by protocol for outgoing, gray for incoming. */
+/** iMessage/Signal look: blue outgoing bubbles for every protocol, light grey for incoming. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
@@ -949,6 +1183,7 @@ private fun MessageBubble(
     protocol: Protocol,
     showReceipt: Boolean,
     lastInBlock: Boolean = true,
+    highlighted: Boolean = false,
     senderLabel: String? = null,
     onSenderClick: (() -> Unit)? = null,
     replyToSender: String? = null,
@@ -957,19 +1192,30 @@ private fun MessageBubble(
     onForward: () -> Unit = {},
     onDelete: () -> Unit = {},
     onRetry: () -> Unit = {},
-    onReact: (String) -> Unit = {},
+    onReact: (String, Boolean) -> Unit = { _, _ -> },
     onEdit: () -> Unit = {},
     onUnsend: () -> Unit = {},
     canEdit: Boolean = false,
     canUnsend: Boolean = false,
     topSpacing: androidx.compose.ui.unit.Dp = 0.dp,
+    compact: Boolean = false,
 ) {
     val clipboard = LocalClipboardManager.current
     var menuOpen by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
+    val highlightBg by animateColorAsState(
+        targetValue = if (highlighted) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        else Color.Transparent,
+        label = "messageHighlight",
+    )
     Column(
-        Modifier.fillMaxWidth().padding(top = topSpacing),
+        Modifier
+            .fillMaxWidth()
+            .padding(top = topSpacing)
+            .clip(RoundedCornerShape(14.dp))
+            .background(highlightBg)
+            .padding(horizontal = 2.dp, vertical = 1.dp),
         horizontalAlignment = if (msg.outgoing) Alignment.End else Alignment.Start
     ) {
         if (senderLabel != null) {
@@ -1013,7 +1259,7 @@ private fun MessageBubble(
                     }
                     Box(
                         Modifier
-                            .widthIn(max = 215.dp)
+                            .widthIn(max = if (compact) 165.dp else 215.dp)
                             .clip(quoteShape)
                             .border(1.5.dp, ghostColor, quoteShape)
                             .padding(horizontal = 12.dp, vertical = 6.dp)
@@ -1070,11 +1316,20 @@ private fun MessageBubble(
         }
         val hasThumb = msg.mediaPath != null && (isImage || isVideo)
         // Fully rounded within a block; only the last bubble gets the tail corner.
+        val bubbleRadius = if (compact) 14.dp else 18.dp
+        val tailRadius = if (compact) 4.dp else 5.dp
         val bubbleShape = RoundedCornerShape(
-            topStart = 18.dp, topEnd = 18.dp,
-            bottomStart = if (!msg.outgoing && lastInBlock) 5.dp else 18.dp,
-            bottomEnd = if (msg.outgoing && lastInBlock) 5.dp else 18.dp,
+            topStart = bubbleRadius, topEnd = bubbleRadius,
+            bottomStart = if (!msg.outgoing && lastInBlock) tailRadius else bubbleRadius,
+            bottomEnd = if (msg.outgoing && lastInBlock) tailRadius else bubbleRadius,
         )
+        val bubbleTextStyle = if (compact) {
+            MaterialTheme.typography.bodyLarge.copy(fontSize = 12.5.sp, lineHeight = 16.5.sp)
+        } else {
+            MaterialTheme.typography.bodyLarge
+        }
+        val mediaMaxW = if (compact) 180.dp else 240.dp
+        val mediaMaxH = if (compact) 240.dp else 320.dp
         val reactions = remember(msg.reactions) { reactionEmojis(msg.reactions) }
         Box {
             if (hasThumb && msg.body.isBlank()) {
@@ -1083,23 +1338,26 @@ private fun MessageBubble(
                     imagePath = posterPath,
                     videoSource = videoSource,
                     shape = bubbleShape,
-                    modifier = Modifier.widthIn(max = 240.dp).heightIn(max = 320.dp),
+                    modifier = Modifier.widthIn(max = mediaMaxW).heightIn(max = mediaMaxH),
                     onLongClick = { menuOpen = true },
                 )
             } else {
                 Box(
                     Modifier
-                        .widthIn(max = 280.dp)
+                        .widthIn(max = if (compact) 194.dp else 280.dp)
                         .clip(bubbleShape)
                         .background(
-                            color = if (msg.outgoing) protocol.color
+                            color = if (msg.outgoing) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.secondaryContainer,
                         )
                         .combinedClickable(
                             onClick = {},
                             onLongClick = { menuOpen = true },
                         )
-                        .padding(horizontal = 13.dp, vertical = 8.dp)
+                        .padding(
+                            horizontal = if (compact) 10.dp else 13.dp,
+                            vertical = if (compact) 6.dp else 8.dp,
+                        )
                 ) {
                     Column {
                         when {
@@ -1107,7 +1365,7 @@ private fun MessageBubble(
                                 imagePath = posterPath,
                                 videoSource = videoSource,
                                 shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.widthIn(max = 240.dp).heightIn(max = 320.dp),
+                                modifier = Modifier.widthIn(max = mediaMaxW).heightIn(max = mediaMaxH),
                                 onLongClick = { menuOpen = true },
                             )
                             isAudio && msg.mediaPath != null -> VoiceMessage(
@@ -1122,7 +1380,7 @@ private fun MessageBubble(
                                     mediaLabel(msg.mediaType),
                                     color = if (msg.outgoing) Color.White
                                     else MaterialTheme.colorScheme.onSecondaryContainer,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    style = bubbleTextStyle,
                                     textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
                                     modifier = Modifier.clickable { openAttachment(ctx, msg.mediaPath!!, msg.mediaType) },
                                 )
@@ -1133,7 +1391,7 @@ private fun MessageBubble(
                                 msg.body,
                                 color = if (msg.outgoing) Color.White
                                 else MaterialTheme.colorScheme.onSecondaryContainer,
-                                style = MaterialTheme.typography.bodyLarge,
+                                style = bubbleTextStyle,
                                 modifier = if (msg.mediaPath != null) Modifier.padding(top = 6.dp) else Modifier,
                             )
                         }
@@ -1161,15 +1419,24 @@ private fun MessageBubble(
                 }
             }
             // Long-press menu: a tapback row, then reply/copy/etc.
+            val myReaction = remember(msg.reactions) { ownReaction(msg.reactions) }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                 Row(Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
                     for (e in listOf("❤️", "👍", "👎", "😂", "‼️", "❓")) {
+                        val active = e == myReaction
                         Text(
                             e,
                             style = MaterialTheme.typography.titleLarge,
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .clickable { menuOpen = false; onReact(e) }
+                                .background(
+                                    if (active) MaterialTheme.colorScheme.primaryContainer
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    menuOpen = false
+                                    onReact(e, shouldAddReaction(msg.reactions, e))
+                                }
                                 .padding(6.dp),
                         )
                     }
@@ -1236,15 +1503,82 @@ private fun MessageBubble(
         if (msg.outgoing && receiptText != null && (showReceipt || msg.status == MessageStatus.FAILED)) {
             Text(
                 receiptText,
-                style = MaterialTheme.typography.labelSmall,
+                style = if (compact) {
+                    MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 12.sp)
+                } else {
+                    MaterialTheme.typography.labelSmall
+                },
                 fontWeight = if (msg.status == MessageStatus.READ) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (msg.status == MessageStatus.FAILED)
                     MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
-                modifier = Modifier.padding(top = 2.dp, end = 4.dp)
+                modifier = Modifier.padding(
+                    top = if (compact) 1.5.dp else 2.dp,
+                    end = if (compact) 3.dp else 4.dp,
+                )
             )
         }
     }
 }
+
+/** Per-item outcome for sending a batch of picked attachments. */
+internal sealed interface BatchAttachmentOutcome {
+    val label: String
+    data class Sent(override val label: String) : BatchAttachmentOutcome
+    data class Failed(override val label: String, val reason: String) : BatchAttachmentOutcome
+}
+
+/**
+ * Send picked attachments sequentially in selection order. A failure on one item is recorded
+ * without aborting the remaining items, so every valid attachment still goes out.
+ */
+internal suspend fun <T> sendAttachmentBatch(
+    items: List<T>,
+    labelFor: (T) -> String,
+    sendOne: suspend (item: T, isFirst: Boolean) -> Result<Unit>,
+): List<BatchAttachmentOutcome> {
+    val outcomes = ArrayList<BatchAttachmentOutcome>(items.size)
+    items.forEachIndexed { idx, item ->
+        val label = labelFor(item).ifBlank { "Item ${idx + 1}" }
+        val res = try {
+            sendOne(item, idx == 0)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+        outcomes += res.fold(
+            onSuccess = { BatchAttachmentOutcome.Sent(label) },
+            onFailure = { BatchAttachmentOutcome.Failed(label, it.message?.ifBlank { null } ?: "Send failed") },
+        )
+    }
+    return outcomes
+}
+
+/** Plain, per-item failure message for a batch send, or null when every item succeeded. */
+internal fun formatBatchAttachmentFailures(outcomes: List<BatchAttachmentOutcome>): String? {
+    val failed = outcomes.filterIsInstance<BatchAttachmentOutcome.Failed>()
+    if (failed.isEmpty()) return null
+    if (outcomes.size == 1) {
+        val f = failed.first()
+        return if (f.label == "Attachment") f.reason else "${f.label}: ${f.reason}"
+    }
+    val sentCount = outcomes.size - failed.size
+    val detail = failed.joinToString("; ") { "${it.label}: ${it.reason}" }
+    return if (sentCount > 0) "Sent $sentCount of ${outcomes.size}. Failed: $detail"
+    else "Couldn't send ${failed.size} items: $detail"
+}
+
+/** Our own reaction emoji on a message (stored under key "me"), or null if none. */
+internal fun ownReaction(reactionsJson: String?): String? {
+    if (reactionsJson.isNullOrBlank()) return null
+    return runCatching {
+        org.json.JSONObject(reactionsJson).optString("me").takeIf { it.isNotBlank() }
+    }.getOrNull()
+}
+
+/** Tapping the reaction we already sent removes it (add = false); a different one replaces it. */
+internal fun shouldAddReaction(reactionsJson: String?, tappedEmoji: String): Boolean =
+    ownReaction(reactionsJson) != tappedEmoji
 
 /** Distinct emoji from the reactions JSON ({"sender":"emoji",...}), most-recent-ish order. */
 private fun reactionEmojis(json: String?): List<String> {
@@ -1258,12 +1592,12 @@ private fun reactionEmojis(json: String?): List<String> {
 private const val BLOCK_GAP_MS = 3 * 60 * 1000L   // >3 min starts a new bubble group
 private const val SEP_GAP_MS = 60 * 60 * 1000L    // >1 hr (or a new day) shows a time separator
 
-/** Centered "Today 3:45 PM"-style separator, or null if this message continues the last cluster. */
-private fun timeSeparator(prev: MessageEntity?, msg: MessageEntity): String? {
+/** Centered ("Today", "9:38 AM")-style separator parts, or null if continuing the last cluster. */
+private fun timeSeparatorParts(prev: MessageEntity?, msg: MessageEntity): Pair<String, String>? {
     val show = prev == null ||
         (msg.timestamp - prev.timestamp) >= SEP_GAP_MS ||
         !sameDay(prev.timestamp, msg.timestamp)
-    return if (show) formatSeparator(msg.timestamp) else null
+    return if (show) formatSeparatorParts(msg.timestamp) else null
 }
 
 private fun sameDay(a: Long, b: Long): Boolean {
@@ -1273,7 +1607,7 @@ private fun sameDay(a: Long, b: Long): Boolean {
         ca.get(java.util.Calendar.DAY_OF_YEAR) == cb.get(java.util.Calendar.DAY_OF_YEAR)
 }
 
-private fun formatSeparator(ts: Long): String {
+private fun formatSeparatorParts(ts: Long): Pair<String, String> {
     val time = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
         .format(java.util.Date(ts))
     val now = java.util.Calendar.getInstance()
@@ -1286,7 +1620,105 @@ private fun formatSeparator(ts: Long): String {
         sameYear -> java.text.SimpleDateFormat("EEE, MMM d", java.util.Locale.getDefault()).format(java.util.Date(ts))
         else -> java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.getDefault()).format(java.util.Date(ts))
     }
-    return "$prefix  $time"
+    return prefix to time
+}
+
+@Composable
+private fun ThreadSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    matchCount: Int,
+    matchIndex: Int,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            androidx.compose.foundation.text.BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 14.sp,
+                ),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = Modifier.weight(1f).focusRequester(focusRequester),
+                decorationBox = { inner ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.secondaryContainer)
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.outline,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Box(Modifier.weight(1f)) {
+                            if (query.isEmpty()) {
+                                Text("Search", fontSize = 14.sp, color = MaterialTheme.colorScheme.outline)
+                            }
+                            inner()
+                        }
+                        if (query.isNotBlank()) {
+                            Text(
+                                if (matchCount > 0) "${matchIndex + 1}/$matchCount" else "0/0",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                        }
+                    }
+                },
+            )
+            IconButton(
+                onClick = onPrev,
+                enabled = matchCount > 0,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    Icons.Filled.KeyboardArrowUp,
+                    contentDescription = "Previous match",
+                    tint = if (matchCount > 0) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                )
+            }
+            IconButton(
+                onClick = onNext,
+                enabled = matchCount > 0,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = "Next match",
+                    tint = if (matchCount > 0) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                )
+            }
+            IconButton(onClick = onClose, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Close",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        HairlineDivider()
+    }
 }
 
 /** Bar above the composer while composing an inline reply; shows the quoted message. */
@@ -1386,6 +1818,7 @@ private fun Composer(
     onAttach: () -> Unit,
     onSend: () -> Unit,
     onSendVoice: (ByteArray) -> Unit,
+    compact: Boolean = false,
     mentionCandidates: List<Pair<String, String>> = emptyList(), // (aci, display name)
     onMentionInserted: (aci: String, token: String) -> Unit = { _, _ -> },
 ) {
@@ -1421,7 +1854,7 @@ private fun Composer(
                 modifier = Modifier.weight(1f),
             )
             Box(
-                Modifier.size(40.dp).background(sendProtocol.color, CircleShape).clickable {
+                Modifier.size(40.dp).background(MaterialTheme.colorScheme.primary, CircleShape).clickable {
                     val bytes = recorder.stop()
                     recording = false
                     if (bytes != null && bytes.isNotEmpty()) onSendVoice(bytes)
@@ -1443,7 +1876,7 @@ private fun Composer(
         mentionCandidates.filter { it.second.contains(mentionQuery, ignoreCase = true) }.take(6)
     else emptyList()
 
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
         if (suggestions.isNotEmpty()) {
             androidx.compose.material3.Surface(
                 tonalElevation = 3.dp, shadowElevation = 4.dp,
@@ -1466,41 +1899,51 @@ private fun Composer(
                 }
             }
         }
+        HairlineDivider()
     // Height matters here more than anywhere else in the app. On a 480x640 screen the keyboard
     // takes two thirds of the display, leaving about 55dp under the top bar for the message list
     // AND this row. The stock OutlinedTextField wants 56dp on its own with fixed 16dp inner
     // padding, so when the row got squeezed the padding held and the text line absorbed the loss
     // — typing showed up as a one-pixel sliver. This row now needs ~48dp, and the field below
     // controls its own padding so it can't happen again.
+    val buttonSize = if (compact) 32.dp else 40.dp
+    val composerTextStyle = if (compact) {
+        MaterialTheme.typography.bodyLarge.copy(fontSize = 13.sp, lineHeight = 17.sp)
+    } else {
+        MaterialTheme.typography.bodyLarge
+    }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+        Modifier.fillMaxWidth().padding(
+            horizontal = if (compact) 6.dp else 8.dp,
+            vertical = if (compact) 5.dp else 6.dp,
+        ),
         verticalAlignment = Alignment.Bottom
     ) {
         Box(
-            Modifier.size(40.dp).clickable(onClick = onAttach),
+            Modifier.size(buttonSize).clickable(onClick = onAttach),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Default.Add,
                 contentDescription = "Attach",
-                tint = sendProtocol.color,
-                modifier = Modifier.size(26.dp),
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(if (compact) 20.dp else 26.dp),
             )
         }
-        Spacer(Modifier.size(4.dp))
+        Spacer(Modifier.size(if (compact) 3.dp else 4.dp))
         // Same pill as OutlinedTextField, built from its own parts so the inner padding is ours.
+        val borderColor = composerBorderColor()
         val fieldColors = OutlinedTextFieldDefaults.colors(
-            unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-            focusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+            unfocusedBorderColor = borderColor,
+            focusedBorderColor = borderColor,
         )
         val fieldInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-        val fieldShape = RoundedCornerShape(22.dp)
+        val fieldShape = RoundedCornerShape(if (compact) 16.dp else 22.dp)
         androidx.compose.foundation.text.BasicTextField(
             value = draft,
             onValueChange = onDraftChange,
-            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-            textStyle = MaterialTheme.typography.bodyLarge
-                .copy(color = MaterialTheme.colorScheme.onSurface),
+            modifier = Modifier.weight(1f).heightIn(min = buttonSize),
+            textStyle = composerTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
             // Past four lines the field scrolls inside itself; if the keyboard leaves less room
             // than that, it scrolls sooner, keeping the line you're typing on in view.
@@ -1521,11 +1964,16 @@ private fun Composer(
                                 Protocol.SMS -> "Text Message · SMS"
                                 else -> sendProtocol.displayName
                             },
+                            style = composerTextStyle,
                             color = MaterialTheme.colorScheme.outline
                         )
                     },
                     colors = fieldColors,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    contentPadding = if (compact) {
+                        PaddingValues(horizontal = 11.dp, vertical = 6.dp)
+                    } else {
+                        PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    },
                     container = {
                         OutlinedTextFieldDefaults.ContainerBox(
                             enabled = true,
@@ -1538,21 +1986,26 @@ private fun Composer(
                 )
             },
         )
-        Spacer(Modifier.size(8.dp))
-        // Send button when there's text; otherwise a mic to record a voice note.
+        Spacer(Modifier.size(if (compact) 6.dp else 8.dp))
+        // Send button when there's text; otherwise a grey mic button to record a voice note.
         if (draft.isNotBlank()) {
             Box(
-                Modifier.size(40.dp)
-                    .background(sendProtocol.color, CircleShape)
+                Modifier.size(buttonSize)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape)
                     .clickable(onClick = onSend),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Default.ArrowUpward, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(22.dp))
+                Icon(
+                    Icons.Default.ArrowUpward,
+                    contentDescription = "Send",
+                    tint = Color.White,
+                    modifier = Modifier.size(if (compact) 18.dp else 22.dp),
+                )
             }
         } else {
             Box(
-                Modifier.size(40.dp)
-                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.3f), CircleShape)
+                Modifier.size(buttonSize)
+                    .background(MaterialTheme.colorScheme.secondaryContainer, CircleShape)
                     .clickable {
                         if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                             == android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1562,7 +2015,12 @@ private fun Composer(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Default.Mic, contentDescription = "Record voice", tint = sendProtocol.color, modifier = Modifier.size(22.dp))
+                Icon(
+                    Icons.Default.Mic,
+                    contentDescription = "Record voice",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(if (compact) 18.dp else 22.dp),
+                )
             }
         }
     }
@@ -1619,54 +2077,60 @@ private fun MediaThumb(
         }
     }
     if (playing && videoSource != null) {
-        val ctx = androidx.compose.ui.platform.LocalContext.current
-        val uri = remember(videoSource) {
-            if (videoSource.startsWith("http")) android.net.Uri.parse(videoSource)
-            else android.net.Uri.fromFile(java.io.File(videoSource))
-        }
-        val player = remember(videoSource) {
-            androidx.media3.exoplayer.ExoPlayer.Builder(ctx).build().apply {
-                setMediaItem(androidx.media3.common.MediaItem.fromUri(uri))
-                repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
-                playWhenReady = true
-                prepare()
-            }
-        }
-        androidx.compose.runtime.DisposableEffect(player) { onDispose { player.release() } }
-        Dialog(onDismissRequest = { playing = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                AndroidView(
-                    factory = { c ->
-                        androidx.media3.ui.PlayerView(c).apply {
-                            this.player = player
-                            // Letterbox to the video's real aspect ratio instead of stretching.
-                            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            useController = true
-                            setShowNextButton(false)
-                            setShowPreviousButton(false)
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-                Row(Modifier.align(Alignment.TopEnd).padding(4.dp)) {
-                    IconButton(onClick = { scope.launch { saveToGallery(ctx, videoSource, video = true) } }) {
-                        Icon(Icons.Filled.Download, contentDescription = "Save", tint = Color.White)
-                    }
-                    IconButton(onClick = { playing = false }) {
-                        Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
-                    }
-                }
-            }
-        }
+        VideoPlayerDialog(videoSource) { playing = false }
     }
     if (viewing && imagePath != null) {
         FullScreenImage(imagePath) { viewing = false }
     }
 }
 
+@Composable
+internal fun VideoPlayerDialog(videoSource: String, onDismiss: () -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val uri = remember(videoSource) {
+        if (videoSource.startsWith("http")) android.net.Uri.parse(videoSource)
+        else android.net.Uri.fromFile(java.io.File(videoSource))
+    }
+    val player = remember(videoSource) {
+        androidx.media3.exoplayer.ExoPlayer.Builder(ctx).build().apply {
+            setMediaItem(androidx.media3.common.MediaItem.fromUri(uri))
+            repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
+            playWhenReady = true
+            prepare()
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(player) { onDispose { player.release() } }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            AndroidView(
+                factory = { c ->
+                    androidx.media3.ui.PlayerView(c).apply {
+                        this.player = player
+                        // Letterbox to the video's real aspect ratio instead of stretching.
+                        resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        useController = true
+                        setShowNextButton(false)
+                        setShowPreviousButton(false)
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            Row(Modifier.align(Alignment.TopEnd).padding(4.dp)) {
+                IconButton(onClick = { scope.launch { saveToGallery(ctx, videoSource, video = true) } }) {
+                    Icon(Icons.Filled.Download, contentDescription = "Save", tint = Color.White)
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
+                }
+            }
+        }
+    }
+}
+
 /** Full-screen image viewer: pinch/double-tap to zoom, drag to pan, share or save. */
 @Composable
-private fun FullScreenImage(path: String, onDismiss: () -> Unit) {
+internal fun FullScreenImage(path: String, onDismiss: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {

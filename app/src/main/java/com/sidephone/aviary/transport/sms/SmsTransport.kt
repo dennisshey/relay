@@ -47,6 +47,7 @@ class SmsTransport(
     // Re-sync contact names/photos whenever the address book changes, so a number you just saved
     // stops showing as a bare number without needing an app restart.
     @Volatile private var contactsObserver: android.database.ContentObserver? = null
+    private val smsParts = SmsPartTracker(File(context.filesDir, "sms_parts.json"))
 
     private val _status = MutableStateFlow<TransportStatus>(
         TransportStatus.NeedsSetup("Set Relay as the default SMS app")
@@ -112,19 +113,36 @@ class SmsTransport(
                         Telephony.Threads.getOrCreateThreadId(context, partner).toString(), partner,
                     )
                 }
-                val (text, image) = mmsBody(mmsId)
-                val mediaPath = image?.let { (mime, bytes) -> mediaStore.save(bytes, mime) }
-                repo.recordMessage(
-                    MessageEntity(
-                        conversationId = convo.id, transportId = ID, externalId = extId,
-                        sender = if (outgoing) "me" else sender,
-                        body = text.ifBlank { if (mediaPath != null) "" else "📎 MMS" },
-                        timestamp = dateMs, outgoing = outgoing,
-                        status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED,
-                        mediaPath = mediaPath, mediaType = image?.first,
-                    ),
-                    countUnread = false,
-                )
+                val (text, media) = mmsBody(mmsId)
+                if (!outgoing && media.isEmpty() && text.isNotBlank()) {
+                    recordIncomingSmsOrReaction(
+                        repo = repo,
+                        convo = convo,
+                        externalId = extId,
+                        sender = sender,
+                        body = text,
+                        timestamp = dateMs,
+                        countUnread = false,
+                    )
+                    continue
+                }
+                // One row per media part, like live MMS receive; extra parts get derived ids.
+                media.ifEmpty { listOf(null) }.forEachIndexed { i, part ->
+                    repo.recordMessage(
+                        MessageEntity(
+                            conversationId = convo.id, transportId = ID,
+                            externalId = if (i == 0) extId else "$extId#$i",
+                            sender = if (outgoing) "me" else sender,
+                            body = if (i == 0) text.ifBlank { if (part != null) "" else "📎 MMS" } else "",
+                            timestamp = dateMs + i, outgoing = outgoing,
+                            status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED,
+                            mediaPath = part?.let { (mime, bytes) -> mediaStore.save(bytes, mime) },
+                            mediaType = part?.first,
+                        ),
+                        countUnread = false,
+                        expectedConversation = convo,
+                    )
+                }
             }
         }
     }
@@ -158,10 +176,10 @@ class SmsTransport(
         }
     }.getOrNull()
 
-    /** Text and (first) image part of a stored MMS, read from its part sub-table. */
-    private fun mmsBody(mmsId: Long): Pair<String, Pair<String, ByteArray>?> {
+    /** Text and media parts (image, video, audio, vCard) of a stored MMS, read from its part sub-table. */
+    private fun mmsBody(mmsId: Long): Pair<String, List<Pair<String, ByteArray>>> {
         var text = ""
-        var image: Pair<String, ByteArray>? = null
+        val media = mutableListOf<Pair<String, ByteArray>>()
         runCatching {
             context.contentResolver.query(
                 Uri.parse("content://mms/part"),
@@ -173,21 +191,20 @@ class SmsTransport(
                 while (p.moveToNext()) {
                     val ct = p.getString(iCt) ?: continue
                     when {
-                        ct.startsWith("text/") ->
+                        MmsPdu.isTextBodyMime(ct) ->
                             p.getString(iText)?.let { text = (text + "\n" + it).trim() }
-                        ct.startsWith("image/") && image == null -> {
-                            val bytes = runCatching {
+                        MmsPdu.isMediaMime(ct) -> {
+                            runCatching {
                                 context.contentResolver.openInputStream(
                                     Uri.parse("content://mms/part/${p.getLong(iPid)}")
                                 )?.use { it.readBytes() }
-                            }.getOrNull()
-                            if (bytes != null) image = ct to bytes
+                            }.getOrNull()?.let { media += ct to it }
                         }
                     }
                 }
             }
         }
-        return text to image
+        return text to media
     }
 
     /** Re-resolve every SMS thread against the address book: fill in a newly-saved contact's name
@@ -251,19 +268,32 @@ class SmsTransport(
                 val outgoing = c.getInt(iType) != Telephony.Sms.MESSAGE_TYPE_INBOX
 
                 val convo = upsertSmsConversation(threadId, address)
-                repo.recordMessage(
-                    MessageEntity(
-                        conversationId = convo.id,
-                        transportId = ID,
+                if (!outgoing) {
+                    recordIncomingSmsOrReaction(
+                        repo = repo,
+                        convo = convo,
                         externalId = extId,
-                        sender = if (outgoing) "me" else address,
+                        sender = address,
                         body = body,
                         timestamp = date,
-                        outgoing = outgoing,
-                        status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED,
-                    ),
-                    countUnread = false, // don't re-badge history on import
-                )
+                        countUnread = false,
+                    )
+                } else {
+                    repo.recordMessage(
+                        MessageEntity(
+                            conversationId = convo.id,
+                            transportId = ID,
+                            externalId = extId,
+                            sender = "me",
+                            body = body,
+                            timestamp = date,
+                            outgoing = true,
+                            status = MessageStatus.SENT,
+                        ),
+                        countUnread = false, // don't re-badge history on import
+                        expectedConversation = convo,
+                    )
+                }
             }
         }
     }
@@ -288,45 +318,29 @@ class SmsTransport(
         conversation: ConversationEntity, body: String, replyTo: MessageEntity?,
     ): Result<Unit> =
         withContext(Dispatchers.IO) {
+            // Record the row BEFORE calling the platform so a failed send stays visible for retry
+            // and sent/delivered PendingIntents can update it by row id.
+            val rowId = repo.recordMessage(
+                MessageEntity(
+                    conversationId = conversation.id,
+                    transportId = ID,
+                    externalId = null,
+                    sender = "me",
+                    body = body,
+                    timestamp = System.currentTimeMillis(),
+                    outgoing = true,
+                    status = MessageStatus.PENDING,
+                ),
+                expectedConversation = conversation,
+            )
             // A group thread has no single SMS destination; group texts go as an MMS to everyone.
             if (conversation.externalId.startsWith("group:")) return@withContext runCatching {
-                val rowId = repo.recordMessage(
-                    MessageEntity(
-                        conversationId = conversation.id, transportId = ID, externalId = null,
-                        sender = "me", body = body, timestamp = System.currentTimeMillis(),
-                        outgoing = true, status = MessageStatus.PENDING,
-                    )
-                )
                 dispatchMms(conversation, rowId, body.ifBlank { null }, emptyList())
-            }
+            }.onFailure { repo.setMessageStatus(rowId, MessageStatus.FAILED) }
+
             runCatching { // SMS has no inline-reply concept; replyTo is ignored.
-                val smsManager = context.getSystemService(SmsManager::class.java)
-                val parts = smsManager.divideMessage(body)
-                smsManager.sendMultipartTextMessage(
-                    conversation.address, null, parts, null, null
-                )
-                // As the default SMS app we are responsible for writing our own sent messages.
-                val values = ContentValues().apply {
-                    put(Telephony.Sms.ADDRESS, conversation.address)
-                    put(Telephony.Sms.BODY, body)
-                    put(Telephony.Sms.DATE, System.currentTimeMillis())
-                    put(Telephony.Sms.READ, 1)
-                }
-                val uri = context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
-                repo.recordMessage(
-                    MessageEntity(
-                        conversationId = conversation.id,
-                        transportId = ID,
-                        externalId = uri?.lastPathSegment,
-                        sender = "me",
-                        body = body,
-                        timestamp = System.currentTimeMillis(),
-                        outgoing = true,
-                        status = MessageStatus.SENT,
-                    )
-                )
-                Unit
-            }
+                dispatchSms(conversation.address, rowId, body)
+            }.onFailure { repo.setMessageStatus(rowId, MessageStatus.FAILED) }
         }
 
     override suspend fun startConversation(address: String): Result<Long> = runCatching {
@@ -368,19 +382,22 @@ class SmsTransport(
             Telephony.Threads.getOrCreateThreadId(context, address)
         }
         val convo = upsertSmsConversation(threadId.toString(), address)
-        val rowId = repo.recordMessage(
-            MessageEntity(
-                conversationId = convo.id,
-                transportId = ID,
-                externalId = uri?.lastPathSegment,
-                sender = address,
-                body = body,
-                timestamp = System.currentTimeMillis(),
-                outgoing = false,
-                status = MessageStatus.RECEIVED,
-            )
-        )
-        if (rowId > 0) notifyIncoming(convo, body)
+        when (val outcome = recordIncomingSmsOrReaction(
+            repo = repo,
+            convo = convo,
+            externalId = uri?.lastPathSegment,
+            sender = address,
+            body = body,
+            timestamp = System.currentTimeMillis(),
+        )) {
+            is IncomingSmsOutcome.MessageInserted -> notifyIncoming(outcome.conversation, body)
+            is IncomingSmsOutcome.ReactionApplied -> {
+                if (outcome.add && outcome.target.outgoing) {
+                    notifyReaction(outcome.conversation, address, outcome.emoji, outcome.target)
+                }
+            }
+            is IncomingSmsOutcome.MessageSkipped -> Unit
+        }
     }
 
     /** Send a picture (and optional caption) as an MMS to the conversation's address. */
@@ -401,7 +418,8 @@ class SmsTransport(
                     sender = "me", body = caption, timestamp = System.currentTimeMillis(),
                     outgoing = true, status = MessageStatus.PENDING,
                     mediaPath = localPath, mediaType = mime,
-                )
+                ),
+                expectedConversation = conversation,
             )
             try {
                 dispatchMms(conversation, rowId, media, mime, fileName ?: "image", caption)
@@ -412,23 +430,106 @@ class SmsTransport(
         }
     }
 
+    /**
+     * Carrier SMS/MMS has no native reaction protocol. Send the standard iOS/Google Messages
+     * fallback phrasing (e.g. `Liked “…”`) so recipients on Apple Messages and Google Messages
+     * fold it back into a native reaction chip.
+     */
+    override suspend fun sendReaction(
+        conversation: ConversationEntity,
+        message: MessageEntity,
+        emoji: String,
+        add: Boolean,
+    ): Result<Unit> {
+        val text = formatSmsReactionText(emoji, message.body, message.mediaType, add)
+        val result = sendText(conversation, text, null)
+        if (result.isSuccess) {
+            message.externalId?.let { extId ->
+                repo.applyReaction(ID, extId, "me", if (add) emoji else null, remove = !add)
+            }
+        }
+        return result
+    }
+
     override suspend fun resend(
         conversation: ConversationEntity, message: MessageEntity,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         repo.setMessageStatus(message.id, MessageStatus.PENDING)
         runCatching {
-            if (message.mediaPath != null) {
-                val bytes = File(message.mediaPath).readBytes()
-                dispatchMms(conversation, message.id, bytes, message.mediaType ?: "image/jpeg", "image", message.body)
-                // MmsSentReceiver flips the row to SENT/FAILED when the send resolves.
-            } else {
-                val smsManager = context.getSystemService(SmsManager::class.java)
-                smsManager.sendMultipartTextMessage(
-                    conversation.address, null, smsManager.divideMessage(message.body), null, null,
-                )
-                repo.setMessageStatus(message.id, MessageStatus.SENT)
+            when {
+                message.mediaPath != null -> {
+                    val bytes = File(message.mediaPath).readBytes()
+                    dispatchMms(conversation, message.id, bytes, message.mediaType ?: "image/jpeg", "image", message.body)
+                    // MmsSentReceiver flips the row to SENT/FAILED when the send resolves.
+                }
+                conversation.externalId.startsWith("group:") -> {
+                    dispatchMms(conversation, message.id, message.body.ifBlank { null }, emptyList())
+                }
+                else -> {
+                    dispatchSms(conversation.address, message.id, message.body)
+                    // SmsStatusReceiver flips the row to SENT/FAILED/DELIVERED when the radio reports.
+                }
             }
         }.onFailure { repo.setMessageStatus(message.id, MessageStatus.FAILED) }
+    }
+
+    private fun dispatchSms(address: String, rowId: Long, body: String) {
+        val smsManager = context.getSystemService(SmsManager::class.java)
+            ?: error("SMS service unavailable")
+        val parts = smsManager.divideMessage(body)
+        require(parts.isNotEmpty()) { "Empty SMS" }
+        smsParts.reset(rowId)
+        val sentIntents = ArrayList<PendingIntent>(parts.size)
+        val deliveryIntents = ArrayList<PendingIntent>(parts.size)
+        for (i in parts.indices) {
+            sentIntents += smsStatusPendingIntent(SmsStatusReceiver.ACTION_SENT, "sent", rowId, i, parts.size)
+            deliveryIntents += smsStatusPendingIntent(SmsStatusReceiver.ACTION_DELIVERED, "deliv", rowId, i, parts.size)
+        }
+        smsManager.sendMultipartTextMessage(address, null, parts, sentIntents, deliveryIntents)
+    }
+
+    private fun smsStatusPendingIntent(
+        action: String, kind: String, rowId: Long, part: Int, total: Int,
+    ): PendingIntent {
+        val intent = Intent(action, Uri.parse("aviary://sms/$kind/$rowId/$part")).apply {
+            setClass(context, SmsStatusReceiver::class.java)
+            putExtra(SmsStatusReceiver.EXTRA_ROW, rowId)
+            putExtra(SmsStatusReceiver.EXTRA_PART, part)
+            putExtra(SmsStatusReceiver.EXTRA_PARTS, total)
+        }
+        val reqCode = ((rowId * 31 + part) * 2 + if (kind == "sent") 0 else 1).toInt()
+        return PendingIntent.getBroadcast(
+            context, reqCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /** Result of an outbound SMS part send: fail on any part error; mark SENT + persist to
+     *  Telephony.Sms.Sent once all parts succeed (never downgrading DELIVERED/READ). */
+    suspend fun onSmsSent(rowId: Long, part: Int, total: Int, ok: Boolean) {
+        val outcome = smsParts.onSent(rowId, part, total, ok)
+        applySmsSentStatus(repo, rowId, outcome) { msg ->
+            val convo = repo.getConversation(msg.conversationId) ?: return@applySmsSentStatus null
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    // As the default SMS app we are responsible for writing our own sent messages.
+                    val values = ContentValues().apply {
+                        put(Telephony.Sms.ADDRESS, convo.address)
+                        put(Telephony.Sms.BODY, msg.body)
+                        put(Telephony.Sms.DATE, msg.timestamp)
+                        put(Telephony.Sms.READ, 1)
+                    }
+                    context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)?.lastPathSegment
+                }.getOrNull()
+            }
+        }
+    }
+
+    /** Delivery report for an outbound SMS part: mark DELIVERED once all parts report delivered
+     *  (never downgrading READ). */
+    suspend fun onSmsDelivered(rowId: Long, part: Int, total: Int, ok: Boolean) {
+        if (!smsParts.onDelivered(rowId, part, total, ok)) return
+        applySmsDeliveredStatus(repo, rowId)
     }
 
     private fun dispatchMms(
@@ -580,7 +681,7 @@ class SmsTransport(
         }
     }
 
-    /** A queued MMS download finished: parse the retrieved PDU and record text + images. */
+    /** A queued MMS download finished: parse the retrieved PDU and record text + media parts. */
     suspend fun onMmsDownloaded(filePath: String, from: String?, ok: Boolean) {
         val bytes = withContext(Dispatchers.IO) {
             val f = File(filePath)
@@ -590,13 +691,14 @@ class SmsTransport(
             recordMms(from, emptyList(), "📎 MMS received (couldn't download)", emptyList()); return
         }
         val r = runCatching { MmsPdu.parseRetrieveConf(bytes) }.getOrNull()
-        recordMms(r?.from ?: from, r?.to ?: emptyList(), r?.text.orEmpty(), r?.images ?: emptyList())
+        val selected = r?.let { MmsPdu.selectParts(it.parts) }
+        recordMms(r?.from ?: from, r?.to ?: emptyList(), selected?.text.orEmpty(), selected?.media ?: emptyList())
     }
 
-    /** Persist a received MMS (image parts as media rows, plus any text) and notify. Reconstructs a
+    /** Persist a received MMS (media parts as rows, plus any text) and notify. Reconstructs a
      *  group thread when the message was addressed to multiple people (From + To/Cc). */
     private suspend fun recordMms(
-        from: String?, to: List<String>, text: String, images: List<MmsPdu.Part>,
+        from: String?, to: List<String>, text: String, media: List<MmsPdu.Part>,
     ) {
         val address = from ?: "MMS"
         // Distinct participants across sender + all recipients. Three or more (you + two others)
@@ -618,32 +720,56 @@ class SmsTransport(
             }
         }
         val now = System.currentTimeMillis()
-        images.forEachIndexed { i, part ->
+        var targetConvo = convo
+        var inserted = false
+        media.forEachIndexed { i, part ->
             val path = withContext(Dispatchers.IO) { mediaStore.save(part.data, part.contentType) }
-            repo.recordMessage(
+            when (val stored = repo.recordMessageWithConversation(
                 MessageEntity(
-                    conversationId = convo.id, transportId = ID, externalId = null,
+                    conversationId = targetConvo.id, transportId = ID, externalId = null,
                     sender = address, body = if (i == 0) text else "",
                     timestamp = now + i, outgoing = false, status = MessageStatus.RECEIVED,
                     mediaPath = path, mediaType = part.contentType,
-                )
-            )
+                ),
+                countUnread = i == 0,
+                expectedConversation = targetConvo,
+            )) {
+                is com.sidephone.aviary.data.RecordMessageOutcome.Inserted -> {
+                    targetConvo = stored.conversation
+                    if (i == 0) inserted = true
+                }
+                is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
+                    stored.conversation?.let { targetConvo = it }
+            }
         }
-        if (images.isEmpty()) {
-            repo.recordMessage(
-                MessageEntity(
-                    conversationId = convo.id, transportId = ID, externalId = null,
-                    sender = address, body = text.ifBlank { "📎 MMS" }, timestamp = now,
-                    outgoing = false, status = MessageStatus.RECEIVED,
-                )
-            )
+        if (media.isEmpty()) {
+            when (val outcome = recordIncomingSmsOrReaction(
+                repo = repo,
+                convo = targetConvo,
+                externalId = null,
+                sender = address,
+                body = text.ifBlank { "📎 MMS" },
+                timestamp = now,
+            )) {
+                is IncomingSmsOutcome.MessageInserted -> {
+                    targetConvo = outcome.conversation
+                    inserted = true
+                }
+                is IncomingSmsOutcome.ReactionApplied -> {
+                    if (outcome.add && outcome.target.outgoing) {
+                        notifyReaction(outcome.conversation, address, outcome.emoji, outcome.target)
+                    }
+                    return
+                }
+                is IncomingSmsOutcome.MessageSkipped -> Unit
+            }
         }
         val preview = when {
             text.isNotBlank() -> text
-            images.isNotEmpty() -> "📷 Photo"
+            media.isNotEmpty() -> com.sidephone.aviary.data.mediaLabel(media.first().contentType)
             else -> "📎 MMS"
         }
-        notifyIncoming(convo, preview, sender = address)
+        if (inserted) notifyIncoming(targetConvo, preview, sender = address)
     }
 
     // ---- group MMS helpers -------------------------------------------------
@@ -702,7 +828,28 @@ class SmsTransport(
             avatarPath = avatarStore.path(convo.externalId),
             isGroup = isGroup,
             groupTitle = if (isGroup) convo.title else null,
-            muted = convo.muted,
+            muted = convo.blocked || convo.muted,
+        )
+    }
+
+    private fun notifyReaction(
+        convo: ConversationEntity,
+        sender: String,
+        emoji: String,
+        target: MessageEntity,
+    ) {
+        val isGroup = convo.externalId.startsWith("group:")
+        val reactor = lookupContactName(sender) ?: if (isGroup) sender else convo.title
+        com.sidephone.aviary.data.Notifier.postReaction(
+            context,
+            convo.id,
+            reactor = reactor,
+            emoji = emoji,
+            targetPreview = target.body.ifBlank { com.sidephone.aviary.data.mediaLabel(target.mediaType) },
+            avatarPath = avatarStore.path(convo.externalId),
+            isGroup = isGroup,
+            groupTitle = if (isGroup) convo.title else null,
+            muted = convo.blocked || convo.muted,
         )
     }
 
@@ -747,5 +894,411 @@ class SmsTransport(
         private const val MMS_OVERHEAD_BYTES = 6 * 1024
         /** Longest edge of an MMS photo; larger only costs bytes the carrier will squash anyway. */
         private const val MMS_MAX_EDGE = 1600
+    }
+}
+
+internal enum class SmsSentOutcome { PENDING, ALL_SENT, FAILED }
+
+internal suspend fun applySmsSentStatus(
+    repo: UnifiedRepository,
+    rowId: Long,
+    outcome: SmsSentOutcome,
+    persistSentToTelephony: suspend (MessageEntity) -> String? = { null },
+) {
+    when (outcome) {
+        SmsSentOutcome.PENDING -> return
+        SmsSentOutcome.FAILED -> repo.upgradeFromPending(rowId, MessageStatus.FAILED)
+        SmsSentOutcome.ALL_SENT -> {
+            val msg = repo.message(rowId) ?: return
+            val extId = if (msg.externalId == null) persistSentToTelephony(msg) else null
+            if (extId != null) {
+                repo.inTransaction {
+                    val current = repo.message(rowId)?.status ?: return@inTransaction
+                    val next = if (current == MessageStatus.PENDING) MessageStatus.SENT else current
+                    repo.setSentResult(rowId, extId, next)
+                }
+            } else {
+                repo.upgradeFromPending(rowId, MessageStatus.SENT)
+            }
+        }
+    }
+}
+
+internal suspend fun applySmsDeliveredStatus(repo: UnifiedRepository, rowId: Long) {
+    repo.inTransaction {
+        val current = repo.message(rowId)?.status ?: return@inTransaction
+        if (current == MessageStatus.PENDING || current == MessageStatus.SENT || current == MessageStatus.FAILED) {
+            repo.setMessageStatus(rowId, MessageStatus.DELIVERED)
+        }
+    }
+}
+
+/**
+ * Tracks multipart SMS sent/delivered callbacks so a message completes only when every part does.
+ * When [storageFile] is given, per-part results are persisted atomically on disk so callbacks
+ * arriving after process death still finish the row.
+ */
+internal class SmsPartTracker(private val storageFile: File? = null) {
+    private class State(
+        val sentOk: MutableSet<Int> = mutableSetOf(),
+        var sentFailed: Boolean = false,
+        val deliveredOk: MutableSet<Int> = mutableSetOf(),
+        var total: Int = 1,
+        var updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    private val states = mutableMapOf<Long, State>()
+
+    init {
+        load()
+    }
+
+    @Synchronized fun reset(rowId: Long) {
+        if (states.remove(rowId) != null) persist()
+    }
+
+    @Synchronized fun onSent(rowId: Long, part: Int, total: Int, ok: Boolean): SmsSentOutcome {
+        if (total <= 1) {
+            if (states.remove(rowId) != null) persist()
+            return if (ok) SmsSentOutcome.ALL_SENT else SmsSentOutcome.FAILED
+        }
+        val state = states.getOrPut(rowId) { State(total = total) }
+        state.total = total
+        state.updatedAt = System.currentTimeMillis()
+        val outcome = if (!ok) {
+            state.sentFailed = true
+            SmsSentOutcome.FAILED
+        } else {
+            state.sentOk += part
+            if (!state.sentFailed && state.sentOk.size >= total) SmsSentOutcome.ALL_SENT
+            else SmsSentOutcome.PENDING
+        }
+        if ((state.sentOk.size >= total || state.sentFailed) && state.deliveredOk.size >= total) {
+            states.remove(rowId)
+        }
+        persist()
+        return outcome
+    }
+
+    @Synchronized fun onDelivered(rowId: Long, part: Int, total: Int, ok: Boolean): Boolean {
+        if (!ok) return false
+        if (total <= 1) {
+            if (states.remove(rowId) != null) persist()
+            return true
+        }
+        val state = states.getOrPut(rowId) { State(total = total) }
+        state.total = total
+        state.updatedAt = System.currentTimeMillis()
+        state.deliveredOk += part
+        val allDelivered = state.deliveredOk.size >= total
+        if (allDelivered && (state.sentOk.size >= total || state.sentFailed)) {
+            states.remove(rowId)
+        }
+        persist()
+        return allDelivered
+    }
+
+    private fun load() {
+        val file = storageFile ?: return
+        if (!file.isFile) return
+        runCatching {
+            val root = org.json.JSONObject(file.readText(Charsets.UTF_8))
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val rowId = k.toLongOrNull() ?: continue
+                val obj = root.optJSONObject(k) ?: continue
+                val sent = mutableSetOf<Int>()
+                obj.optJSONArray("s")?.let { arr ->
+                    for (i in 0 until arr.length()) sent += arr.getInt(i)
+                }
+                val delivered = mutableSetOf<Int>()
+                obj.optJSONArray("d")?.let { arr ->
+                    for (i in 0 until arr.length()) delivered += arr.getInt(i)
+                }
+                states[rowId] = State(
+                    sentOk = sent,
+                    sentFailed = obj.optBoolean("f", false),
+                    deliveredOk = delivered,
+                    total = obj.optInt("t", 1),
+                    updatedAt = obj.optLong("u", System.currentTimeMillis()),
+                )
+            }
+        }
+    }
+
+    private fun persist() {
+        val file = storageFile ?: return
+        val now = System.currentTimeMillis()
+        if (states.size > MAX_PERSISTED_ROWS) {
+            val cutoff = now - STALE_AGE_MS
+            states.entries.removeAll { it.value.updatedAt < cutoff }
+            if (states.size > MAX_PERSISTED_ROWS) {
+                val keep = states.entries.sortedByDescending { it.value.updatedAt }
+                    .take(MAX_PERSISTED_ROWS).map { it.key }.toSet()
+                states.keys.retainAll(keep)
+            }
+        }
+        runCatching {
+            if (states.isEmpty()) {
+                file.delete()
+                return
+            }
+            val root = org.json.JSONObject()
+            for ((rowId, state) in states) {
+                val obj = org.json.JSONObject()
+                obj.put("s", org.json.JSONArray(state.sentOk.sorted()))
+                obj.put("f", state.sentFailed)
+                obj.put("d", org.json.JSONArray(state.deliveredOk.sorted()))
+                obj.put("t", state.total)
+                obj.put("u", state.updatedAt)
+                root.put(rowId.toString(), obj)
+            }
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.outputStream().use { out ->
+                out.write(root.toString().toByteArray(Charsets.UTF_8))
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(tmp.readBytes())
+                tmp.delete()
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_PERSISTED_ROWS = 200
+        private const val STALE_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    }
+}
+
+/**
+ * Standard iOS Messages / Google Messages SMS reaction fallback phrasing.
+ * Both Apple Messages and Google Messages recognize these exact curly-quoted strings
+ * and display them as native reaction badges over carrier SMS.
+ */
+internal fun formatSmsReactionText(
+    emoji: String,
+    targetBody: String,
+    targetMediaType: String?,
+    add: Boolean,
+): String {
+    val cleanBody = targetBody.trim().replace('\n', ' ')
+    val target = if (cleanBody.isNotEmpty()) {
+        val snippet = if (cleanBody.length > 80) cleanBody.take(79) + "…" else cleanBody
+        "“$snippet”"
+    } else when {
+        targetMediaType?.startsWith("image/") == true -> "an image"
+        targetMediaType?.startsWith("video/") == true -> "a video"
+        targetMediaType?.startsWith("audio/") == true -> "an audio message"
+        else -> "an attachment"
+    }
+    return if (add) {
+        when (emoji) {
+            "❤️", "❤", "♥" -> "Loved $target"
+            "👍" -> "Liked $target"
+            "👎" -> "Disliked $target"
+            "😂" -> "Laughed at $target"
+            "‼️", "!!" -> "Emphasized $target"
+            "❓", "?" -> "Questioned $target"
+            else -> "Reacted $emoji to $target"
+        }
+    } else {
+        when (emoji) {
+            "❤️", "❤", "♥" -> "Removed a heart from $target"
+            "👍" -> "Removed a like from $target"
+            "👎" -> "Removed a dislike from $target"
+            "😂" -> "Removed a laugh from $target"
+            "‼️", "!!" -> "Removed an emphasis from $target"
+            "❓", "?" -> "Removed a question from $target"
+            else -> "Removed $emoji from $target"
+        }
+    }
+}
+
+internal sealed interface SmsReactionTarget {
+    data class Quote(val text: String) : SmsReactionTarget
+    data object Image : SmsReactionTarget
+    data object Video : SmsReactionTarget
+    data object Audio : SmsReactionTarget
+    data object Attachment : SmsReactionTarget
+}
+
+internal data class ParsedSmsReaction(
+    val emoji: String,
+    val add: Boolean,
+    val target: SmsReactionTarget,
+)
+
+internal sealed interface IncomingSmsOutcome {
+    data class MessageInserted(val conversation: ConversationEntity) : IncomingSmsOutcome
+    data object MessageSkipped : IncomingSmsOutcome
+    data class ReactionApplied(
+        val conversation: ConversationEntity,
+        val target: MessageEntity,
+        val emoji: String,
+        val add: Boolean,
+    ) : IncomingSmsOutcome
+}
+
+private val SMS_ADD_PREFIXES = listOf(
+    "Loved " to "❤️",
+    "Liked " to "👍",
+    "Disliked " to "👎",
+    "Laughed at " to "😂",
+    "Emphasized " to "‼️",
+    "Questioned " to "❓",
+)
+
+private val SMS_REMOVE_PREFIXES = listOf(
+    "Removed a heart from " to "❤️",
+    "Removed a like from " to "👍",
+    "Removed a dislike from " to "👎",
+    "Removed a laugh from " to "😂",
+    "Removed an emphasis from " to "‼️",
+    "Removed a question from " to "❓",
+)
+
+private fun isEmojiToken(token: String): Boolean =
+    token.isNotEmpty() && token.none { it.isWhitespace() || it in 'a'..'z' || it in 'A'..'Z' }
+
+private fun parseSmsReactionTarget(raw: String): SmsReactionTarget? {
+    val s = raw.trim()
+    if (s.length >= 3 && s.startsWith("“") && s.endsWith("”")) {
+        return SmsReactionTarget.Quote(s.substring(1, s.length - 1))
+    }
+    if (s.length >= 3 && s.startsWith("\"") && s.endsWith("\"")) {
+        return SmsReactionTarget.Quote(s.substring(1, s.length - 1))
+    }
+    return when (s) {
+        "an image", "a photo" -> SmsReactionTarget.Image
+        "a video", "a movie" -> SmsReactionTarget.Video
+        "an audio message" -> SmsReactionTarget.Audio
+        "an attachment" -> SmsReactionTarget.Attachment
+        else -> null
+    }
+}
+
+/**
+ * Parse an incoming iOS Messages / Google Messages SMS reaction fallback phrase (add or remove).
+ * Returns null when [body] is an ordinary message rather than a reaction phrase.
+ */
+internal fun parseSmsReactionText(body: String): ParsedSmsReaction? {
+    val trimmed = body.trim()
+    for ((prefix, emoji) in SMS_ADD_PREFIXES) {
+        if (trimmed.startsWith(prefix)) {
+            val target = parseSmsReactionTarget(trimmed.removePrefix(prefix)) ?: return null
+            return ParsedSmsReaction(emoji = emoji, add = true, target = target)
+        }
+    }
+    if (trimmed.startsWith("Reacted ")) {
+        val rest = trimmed.removePrefix("Reacted ")
+        val sep = rest.indexOf(" to ")
+        if (sep > 0) {
+            val emoji = rest.substring(0, sep).trim()
+            if (isEmojiToken(emoji)) {
+                val target = parseSmsReactionTarget(rest.substring(sep + 4)) ?: return null
+                return ParsedSmsReaction(emoji = emoji, add = true, target = target)
+            }
+        }
+    }
+    for ((prefix, emoji) in SMS_REMOVE_PREFIXES) {
+        if (trimmed.startsWith(prefix)) {
+            val target = parseSmsReactionTarget(trimmed.removePrefix(prefix)) ?: return null
+            return ParsedSmsReaction(emoji = emoji, add = false, target = target)
+        }
+    }
+    if (trimmed.startsWith("Removed ")) {
+        val rest = trimmed.removePrefix("Removed ")
+        val sep = rest.indexOf(" from ")
+        if (sep > 0) {
+            val emoji = rest.substring(0, sep).trim()
+            if (isEmojiToken(emoji)) {
+                val target = parseSmsReactionTarget(rest.substring(sep + 6)) ?: return null
+                return ParsedSmsReaction(emoji = emoji, add = false, target = target)
+            }
+        }
+    }
+    return null
+}
+
+/** Find the most recent message in [recentNewestFirst] matching [target], or null. */
+internal fun findSmsReactionTarget(
+    recentNewestFirst: List<MessageEntity>,
+    target: SmsReactionTarget,
+): MessageEntity? = when (target) {
+    is SmsReactionTarget.Quote -> {
+        val q = target.text
+        recentNewestFirst.firstOrNull { msg ->
+            val candidate = msg.body.trim().replace('\n', ' ')
+            if (candidate.isEmpty()) {
+                false
+            } else if (candidate == q) {
+                true
+            } else if (q.endsWith("…") && q.length > 1) {
+                candidate.startsWith(q.dropLast(1))
+            } else if (q.endsWith("...") && q.length > 3) {
+                candidate.startsWith(q.dropLast(3))
+            } else {
+                false
+            }
+        }
+    }
+    is SmsReactionTarget.Image -> recentNewestFirst.firstOrNull { it.mediaType?.startsWith("image/") == true }
+    is SmsReactionTarget.Video -> recentNewestFirst.firstOrNull { it.mediaType?.startsWith("video/") == true }
+    is SmsReactionTarget.Audio -> recentNewestFirst.firstOrNull { it.mediaType?.startsWith("audio/") == true }
+    is SmsReactionTarget.Attachment -> recentNewestFirst.firstOrNull { it.mediaPath != null || it.mediaUrl != null }
+}
+
+/**
+ * Apply an incoming SMS/MMS body as a reaction on an earlier message in [convo] when it parses as
+ * a reaction phrase and matches a message in the same thread; otherwise store it as a normal text.
+ */
+internal suspend fun recordIncomingSmsOrReaction(
+    repo: UnifiedRepository,
+    convo: ConversationEntity,
+    externalId: String?,
+    sender: String,
+    body: String,
+    timestamp: Long,
+    countUnread: Boolean = true,
+): IncomingSmsOutcome {
+    val parsed = parseSmsReactionText(body)
+    if (parsed != null) {
+        val matched = repo.applyReactionMatching(
+            expectedConversation = convo,
+            from = sender,
+            emoji = if (parsed.add) parsed.emoji else null,
+            remove = !parsed.add,
+        ) { recent -> findSmsReactionTarget(recent, parsed.target) }
+        if (matched != null) {
+            return IncomingSmsOutcome.ReactionApplied(
+                conversation = matched.first,
+                target = matched.second,
+                emoji = parsed.emoji,
+                add = parsed.add,
+            )
+        }
+    }
+    return when (val stored = repo.recordMessageWithConversation(
+        MessageEntity(
+            conversationId = convo.id,
+            transportId = SmsTransport.ID,
+            externalId = externalId,
+            sender = sender,
+            body = body,
+            timestamp = timestamp,
+            outgoing = false,
+            status = MessageStatus.RECEIVED,
+        ),
+        countUnread = countUnread,
+        expectedConversation = convo,
+    )) {
+        is com.sidephone.aviary.data.RecordMessageOutcome.Inserted ->
+            IncomingSmsOutcome.MessageInserted(stored.conversation)
+        is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
+            IncomingSmsOutcome.MessageSkipped
     }
 }

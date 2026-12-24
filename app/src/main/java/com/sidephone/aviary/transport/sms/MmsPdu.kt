@@ -18,6 +18,8 @@ object MmsPdu {
     )
 
     data class Part(val contentType: String, val data: ByteArray)
+    data class SelectedParts(val text: String, val media: List<Part>)
+
     data class Retrieved(
         val from: String?,
         /** To + Cc recipients (everyone the message was addressed to, which for an inbound group
@@ -27,10 +29,44 @@ object MmsPdu {
         val dateSeconds: Long?,
         val parts: List<Part>,
     ) {
-        /** Concatenated text parts (SMIL layout excluded). */
-        val text: String get() = parts.filter { it.contentType.startsWith("text/") }
-            .joinToString("\n") { String(it.data, Charsets.UTF_8) }.trim()
-        val images: List<Part> get() = parts.filter { it.contentType.startsWith("image/") }
+        /** Concatenated plain-text parts (SMIL and vCards excluded). */
+        val text: String get() = selectParts(parts).text
+        /** Kept media parts: image, video, audio, and vCard contact cards. */
+        val media: List<Part> get() = selectParts(parts).media
+    }
+
+    /** Partition MMS parts into concatenated body text and saved media attachments. */
+    fun selectParts(parts: List<Part>): SelectedParts {
+        val textParts = mutableListOf<String>()
+        val mediaParts = mutableListOf<Part>()
+        for (part in parts) {
+            when {
+                isMediaMime(part.contentType) -> mediaParts += part
+                isTextBodyMime(part.contentType) -> textParts += String(part.data, Charsets.UTF_8)
+            }
+        }
+        return SelectedParts(textParts.joinToString("\n").trim(), mediaParts)
+    }
+
+    private fun normalizeMime(contentType: String): String =
+        contentType.substringBefore(';').trim().lowercase()
+
+    private fun isSmil(mime: String): Boolean =
+        mime == "application/smil" || mime.endsWith("/smil") || mime.endsWith("/smil+xml")
+
+    private fun isVcard(mime: String): Boolean =
+        mime == "text/vcard" || mime == "text/x-vcard"
+
+    internal fun isMediaMime(contentType: String): Boolean {
+        val mime = normalizeMime(contentType)
+        if (isSmil(mime)) return false
+        return isVcard(mime) || mime.startsWith("image/") ||
+            mime.startsWith("video/") || mime.startsWith("audio/")
+    }
+
+    internal fun isTextBodyMime(contentType: String): Boolean {
+        val mime = normalizeMime(contentType)
+        return mime.startsWith("text/") && !isVcard(mime) && !isSmil(mime)
     }
 
     // MMS header field codes (already OR'd with 0x80 as they appear on the wire).
@@ -228,6 +264,7 @@ object MmsPdu {
 
     private fun wellKnownContentType(code: Int): String = when (code) {
         0x03 -> "text/plain"
+        0x07 -> "text/x-vcard"
         0x1D -> "image/gif"
         0x1E -> "image/jpeg"
         0x1F -> "image/tiff"

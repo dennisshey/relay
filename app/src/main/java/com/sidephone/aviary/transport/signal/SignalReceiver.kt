@@ -8,6 +8,7 @@ import com.sidephone.aviary.data.InboxCategory
 import com.sidephone.aviary.data.MessageEntity
 import com.sidephone.aviary.data.MessageStatus
 import com.sidephone.aviary.data.UnifiedRepository
+import com.sidephone.aviary.data.shouldSilenceNotification
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -138,13 +139,6 @@ class SignalReceiver(
                         diagnosticsRun = true
                         topUpPreKeysIfLow()
                         backfillNames()
-                        scope.launch(Dispatchers.IO) {
-                            val who = runCatching {
-                                SignalApi(SignalTrust.okHttpClient(context))
-                                    .debugGet(account.authToken(), "/v1/accounts/whoami")
-                            }.getOrElse { "err:${it.message}" }
-                            Log.i("SignalReply", "whoami=$who  storedAci=${account.aci} pni=${account.pni}")
-                        }
                     }
                 }
 
@@ -569,7 +563,7 @@ class SignalReceiver(
 
         val aci = senderAci ?: return
         if (!retriedEnvelopes.add("$aci.$senderDevice:$sentTimestamp")) return // once per message
-        Log.i(TAG, "decrypt failed (${error.javaClass.simpleName}); retry receipt -> $aci.$senderDevice")
+        Log.i(TAG, "decrypt failed (${error.javaClass.simpleName}); sending retry receipt")
         scope.launch(Dispatchers.IO) {
             SignalSender(store, account, SignalTrust.okHttpClient(context))
                 .sendRetryReceipt(
@@ -616,9 +610,29 @@ class SignalReceiver(
             return
         }
 
+        // Remote delete (DataMessage.delete, field 17): sender retracted a previously sent message.
+        // Scoped to the verified sender (or our own outgoing row via SyncMessage.sent) so nobody
+        // can delete another participant's message.
+        MiniProto.bytesField(dm, 17)?.let { deleteBytes ->
+            val targetTs = MiniProto.varintField(MiniProto.parse(deleteBytes), 1) ?: return
+            val targetExternalId = if (outgoing) "out:$targetTs" else "$fromAci:$targetTs"
+            repo.deleteMessageWithAttachmentsByExternal(SignalTransport.ID, targetExternalId)
+            return
+        }
+
         val text = MiniProto.stringField(dm, 1) // body
-        val attachment = MiniProto.bytesField(dm, 2) // attachments (first)
-        if (text == null && attachment == null) return
+        val attachmentBytes = dm.mapNotNull { if (it.number == 2) it.bytes else null }
+        val profileKey = MiniProto.bytesField(dm, 6)
+        if (profileKey != null && profileKey.size == 32) {
+            if (outgoing) {
+                if (account.profileKey == null || !account.profileKey!!.contentEquals(profileKey)) {
+                    account.profileKey = profileKey
+                }
+            } else {
+                store.saveProfileKey(fromAci, profileKey)
+            }
+        }
+        if (text == null && attachmentBytes.isEmpty()) return
 
         // Quote (DataMessage.quote, field 8): this message replies to another. The quote
         // carries the original's timestamp (1), author (3), and a text snapshot (4).
@@ -638,19 +652,18 @@ class SignalReceiver(
                 ?: repo.bodyForExternal(SignalTransport.ID, replyToExternalId!!)?.take(90)
         }
         val groupMasterKey = MiniProto.bytesField(dm, 15)?.let { MiniProto.bytesField(MiniProto.parse(it), 1) }
-        val profileKey = MiniProto.bytesField(dm, 6)
         val ts = MiniProto.varintField(dm, 7) ?: serverTimestamp
 
-        var mediaPath: String? = null
-        var mediaType: String? = null
-        if (attachment != null) {
+        val downloaded = mutableListOf<Pair<String, String?>>()
+        if (attachmentBytes.isNotEmpty()) {
             val attachments = SignalAttachments(SignalTrust.okHttpClient(context))
-            val pointer = attachments.parse(attachment)
-            attachments.download(pointer, context.cacheDir)?.let { file ->
-                try {
-                    mediaPath = mediaStore.importFile(file, pointer.contentType).absolutePath
-                    mediaType = pointer.contentType
-                } finally { file.delete() }
+            for (raw in attachmentBytes) {
+                val pointer = attachments.parse(raw)
+                attachments.download(pointer, context.cacheDir)?.let { file ->
+                    try {
+                        downloaded += mediaStore.importFile(file, pointer.contentType).absolutePath to pointer.contentType
+                    } finally { file.delete() }
+                }
             }
         }
 
@@ -695,7 +708,7 @@ class SignalReceiver(
                 title = "Signal group", address = "group",
                 messageSender = msgSender, messageExternalId = msgExternalId,
                 text = renderedText, ts = ts, outgoing = outgoing,
-                mediaPath = mediaPath, mediaType = mediaType,
+                attachments = downloaded,
                 replyToExternalId = replyToExternalId, replyToPreview = replyToPreview,
                 aimedAtMe = aimedAtMe,
             )
@@ -709,7 +722,7 @@ class SignalReceiver(
                 address = fromE164 ?: convoAci,
                 messageSender = msgSender, messageExternalId = msgExternalId,
                 text = renderedText, ts = ts, outgoing = outgoing,
-                mediaPath = mediaPath, mediaType = mediaType,
+                attachments = downloaded,
                 replyToExternalId = replyToExternalId, replyToPreview = replyToPreview,
                 aimedAtMe = aimedAtMe,
             )
@@ -747,7 +760,7 @@ class SignalReceiver(
         externalId: String, title: String, address: String,
         messageSender: String, messageExternalId: String,
         text: String, ts: Long, outgoing: Boolean,
-        mediaPath: String? = null, mediaType: String? = null,
+        attachments: List<Pair<String, String?>> = emptyList(),
         replyToExternalId: String? = null, replyToPreview: String? = null,
         /** The message @mentions you or replies to something you sent. */
         aimedAtMe: Boolean = false,
@@ -759,48 +772,61 @@ class SignalReceiver(
             title = title,
             category = InboxCategory.PRIMARY,
         )
-        val rowId = repo.recordMessage(
-            MessageEntity(
-                conversationId = convo.id,
-                transportId = SignalTransport.ID,
-                externalId = messageExternalId,
-                sender = messageSender,
-                body = text,
-                timestamp = ts,
-                outgoing = outgoing,
-                status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED,
-                mediaPath = mediaPath,
-                mediaType = mediaType,
-                replyToExternalId = replyToExternalId,
-                replyToPreview = replyToPreview,
-            )
+        val status = if (outgoing) MessageStatus.SENT else MessageStatus.RECEIVED
+        val rows = buildSignalAttachmentMessages(
+            conversationId = convo.id,
+            messageExternalId = messageExternalId,
+            messageSender = messageSender,
+            text = text,
+            timestamp = ts,
+            outgoing = outgoing,
+            status = status,
+            attachments = attachments,
+            replyToExternalId = replyToExternalId,
+            replyToPreview = replyToPreview,
         )
-        // Notify for genuinely new incoming messages (not our own, not re-syncs).
-        if (rowId > 0 && !outgoing) {
+        var storedConvo = convo
+        var insertedFirst = false
+        rows.forEachIndexed { i, msg ->
+            when (val outcome = repo.recordMessageWithConversation(
+                msg,
+                countUnread = i == 0 && !outgoing,
+                expectedConversation = storedConvo,
+            )) {
+                is com.sidephone.aviary.data.RecordMessageOutcome.Inserted -> {
+                    storedConvo = outcome.conversation
+                    if (i == 0) insertedFirst = true
+                }
+                is com.sidephone.aviary.data.RecordMessageOutcome.Skipped ->
+                    outcome.conversation?.let { storedConvo = it }
+            }
+        }
+        // Notify for genuinely new incoming messages (not our own, not re-syncs), using the
+        // authoritative post-restore conversation id returned by recordMessageWithConversation.
+        if (insertedFirst && !outgoing) {
             val isGroup = externalId.startsWith("group:")
             val senderName = contactNames.get(messageSender)
-                ?: if (isGroup) "Someone" else convo.title
+                ?: if (isGroup) "Someone" else storedConvo.title
             // A group message aimed at you — an @mention, or a reply to something you sent —
             // gets through even when the group is muted or filed as secondary. That is how
             // Signal itself treats mentions in a muted chat, and it is the whole point of
             // muting a busy group rather than leaving it: you still want the parts meant for
             // you. Everything else follows the usual rules — secondary groups stay quiet,
             // secondary 1:1 threads still notify, primary always notifies.
-            val muted = if (isGroup && aimedAtMe) false
-            else convo.muted || (convo.category == InboxCategory.SECONDARY && isGroup)
+            val muted = storedConvo.shouldSilenceNotification(isGroup = isGroup, aimedAtMe = aimedAtMe)
             com.sidephone.aviary.data.Notifier.post(
-                context, convo.id,
+                context, storedConvo.id,
                 sender = senderName,
                 body = text.ifBlank { "📎 Attachment" },
                 // Group: prefer the sender's avatar, fall back to the group's.
                 avatarPath = avatarStore.path(messageSender) ?: avatarStore.path(externalId),
                 timestamp = ts,
                 isGroup = isGroup,
-                groupTitle = convo.title,
+                groupTitle = storedConvo.title,
                 muted = muted,
             )
         }
-        return convo
+        return storedConvo
     }
 
     /**
@@ -825,7 +851,7 @@ class SignalReceiver(
             timestamp = if (ts > 0) ts else System.currentTimeMillis(),
             isGroup = isGroup,
             groupTitle = convo.title,
-            muted = convo.muted || convo.category == InboxCategory.SECONDARY,
+            muted = convo.shouldSilenceNotification(isGroup = isGroup, silenceSecondaryDirect = true),
         )
     }
 
@@ -866,13 +892,20 @@ class SignalReceiver(
         }
     }
 
-    /** Fetch the group's title + avatar and rename the thread. */
+    /** Fetch the group's title + avatar and rename the thread. Also caches member profile keys. */
     private fun resolveGroupName(masterKey: ByteArray, convoId: Long, externalId: String) {
         val aci = account.aci ?: return
         val pni = account.pni ?: return
         scope.launch(Dispatchers.IO) {
             val info = SignalGroups(SignalTrust.okHttpClient(context))
                 .fetch(account.authToken(), aci, pni, masterKey, includeAvatar = true)
+            info.memberProfileKeys.forEach { (memberAci, key) ->
+                if (memberAci.equals(aci, ignoreCase = true)) {
+                    if (account.profileKey == null) account.profileKey = key
+                } else {
+                    store.saveProfileKey(memberAci, key)
+                }
+            }
             info.avatar?.let { avatarStore.save(externalId, it) }
             info.title?.let { repo.setConversationTitle(convoId, it) }
         }
@@ -958,4 +991,57 @@ class SignalReceiver(
             "BUkY0I+9+oPgDCn4+Ac6Iu813yvqkDr/ga8DzLxFxuk6",
         )
     }
+}
+
+/** Unique externalId per attachment in a multi-attachment Signal DataMessage. */
+internal fun signalAttachmentExternalId(baseExternalId: String, index: Int): String =
+    if (index == 0) baseExternalId else "$baseExternalId#$index"
+
+/** Build one or more message rows for a Signal DataMessage. Every attachment row keeps the
+ *  original Signal [timestamp] so replies and reactions always address the true sent timestamp;
+ *  display order is preserved by insertion row id order (`ORDER BY timestamp ASC, id ASC`). */
+internal fun buildSignalAttachmentMessages(
+    conversationId: Long,
+    messageExternalId: String,
+    messageSender: String,
+    text: String,
+    timestamp: Long,
+    outgoing: Boolean,
+    status: MessageStatus,
+    attachments: List<Pair<String, String?>> = emptyList(),
+    replyToExternalId: String? = null,
+    replyToPreview: String? = null,
+): List<MessageEntity> {
+    val first = attachments.firstOrNull()
+    val rows = ArrayList<MessageEntity>(maxOf(1, attachments.size))
+    rows += MessageEntity(
+        conversationId = conversationId,
+        transportId = SignalTransport.ID,
+        externalId = signalAttachmentExternalId(messageExternalId, 0),
+        sender = messageSender,
+        body = text,
+        timestamp = timestamp,
+        outgoing = outgoing,
+        status = status,
+        mediaPath = first?.first,
+        mediaType = first?.second,
+        replyToExternalId = replyToExternalId,
+        replyToPreview = replyToPreview,
+    )
+    for (i in 1 until attachments.size) {
+        val (path, type) = attachments[i]
+        rows += MessageEntity(
+            conversationId = conversationId,
+            transportId = SignalTransport.ID,
+            externalId = signalAttachmentExternalId(messageExternalId, i),
+            sender = messageSender,
+            body = "",
+            timestamp = timestamp,
+            outgoing = outgoing,
+            status = status,
+            mediaPath = path,
+            mediaType = type,
+        )
+    }
+    return rows
 }
