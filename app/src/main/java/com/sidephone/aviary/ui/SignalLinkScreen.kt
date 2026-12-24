@@ -44,11 +44,11 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.sidephone.aviary.RelayApp
 import com.sidephone.aviary.transport.signal.SignalTransport
-import java.net.URLEncoder
 
 @Composable
 fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
     val state by app.signalTransport.linkState.collectAsState()
+    val shareUrl by app.signalTransport.qrShareUrl.collectAsState()
     val context = LocalContext.current
     val compact = isCompactWidth()
     var openError by remember { mutableStateOf<String?>(null) }
@@ -132,11 +132,10 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
                                 .background(Color.White, RoundedCornerShape(10.dp))
                                 .padding(8.dp),
                         )
-                        val shareUrl = remember(s.uri) { signalQrLink(s.uri) }
-                        if (shareUrl != null) {
+                        shareUrl?.let { url ->
                             Spacer(Modifier.size(if (compact) 10.dp else 12.dp))
                             OutlinedButton(
-                                onClick = { shareLink(context, shareUrl) },
+                                onClick = { shareLink(context, url) },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text("Share link")
@@ -198,8 +197,6 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
     }
 }
 
-private const val SIGNAL_QR_LINK_PREFIX = "https://dennisshey.github.io/relay/link/#"
-
 /** True when leaving the screen should tear down an active linking session. */
 internal fun shouldCancelLinking(
     changingConfigurations: Boolean,
@@ -222,13 +219,6 @@ internal fun signalQrSizeDp(maxWidthDp: Float, compact: Boolean): Float =
 /** True if [uri] is a valid Signal linked-device deep link (`sgnl://linkdevice?uuid=...&pub_key=...`). */
 internal fun isValidSignalLinkUri(uri: String): Boolean =
     uri.startsWith("sgnl://linkdevice?") && uri.contains("uuid=") && uri.contains("pub_key=")
-
-/** Build a self-contained link showing the QR for [uri] in its fragment, or null if [uri] is invalid. */
-internal fun signalQrLink(uri: String): String? {
-    if (!isValidSignalLinkUri(uri)) return null
-    val fragment = URLEncoder.encode(uri, "UTF-8").replace("+", "%20")
-    return SIGNAL_QR_LINK_PREFIX + fragment
-}
 
 /** Share a plain-text link via the system share sheet. */
 private fun shareLink(context: Context, link: String) {

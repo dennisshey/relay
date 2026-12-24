@@ -75,6 +75,15 @@ class SignalTransport(
     private val _linkState = MutableStateFlow<LinkState>(LinkState.Idle)
     val linkState: StateFlow<LinkState> = _linkState
 
+    private val qrServer = SignalQrServerHolder()
+    val qrShareUrl: StateFlow<String?> = qrServer.shareUrl
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            linkState.collect { qrServer.onLinkState(it) }
+        }
+    }
+
     private var linkJob: Job? = null
     private var socket: WebSocket? = null
     private var receiver: SignalReceiver? = null
@@ -106,6 +115,7 @@ class SignalTransport(
     @Synchronized
     fun resetStoresForRestore() {
         stopReceiving()
+        qrServer.stop()
         aciStoreCache = null
         pniStoreCache = null
     }
@@ -717,6 +727,7 @@ class SignalTransport(
     fun cancelLinking() {
         socket?.close(1000, "cancelled")
         linkJob?.cancel()
+        qrServer.stop()
         if (_linkState.value !is LinkState.Linked) _linkState.value = LinkState.Idle
     }
 
