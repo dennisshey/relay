@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Relay Signal QR code</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: #f5f5f7;
+    color: #1c1c1e;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+    padding: 24px;
+    text-align: center;
+  }
+  canvas {
+    display: block;
+    background: #ffffff;
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+  #caption {
+    font-size: 16px;
+    line-height: 1.4;
+    color: #3c3c43;
+  }
+  #error {
+    max-width: 460px;
+    font-size: 18px;
+    line-height: 1.5;
+    color: #1c1c1e;
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<!--
+  Self-contained ISO/IEC 18004 QR Code encoder (Byte mode, Error Correction Level M, Versions 1-20).
+  MIT License (c) Relay contributors. Zero external dependencies; all rendering happens locally.
+-->
+<main>
+  <canvas id="qr" role="img" aria-label="Signal linking QR code" hidden></canvas>
+  <p id="caption" hidden>Scan with Signal: Settings, Linked devices, Link new device.</p>
+  <p id="error" hidden>No Signal linking code in this link. Open the link from Relay again.</p>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  // ISO/IEC 18004 Table 9 for Error Correction Level M, Versions 1..20: [ecCodewordsPerBlock, numBlocks]
+  var EC_M = [
+    null,
+    [10, 1], [16, 1], [26, 1], [18, 2], [24, 2],
+    [16, 4], [18, 4], [22, 4], [22, 5], [26, 5],
+    [30, 5], [22, 8], [22, 9], [24, 9], [24, 10],
+    [28, 10], [28, 11], [26, 13], [26, 14], [26, 16]
+  ];
+
+  function alignmentPositions(ver) {
+    if (ver === 1) return [];
+    var size = ver * 4 + 17;
+    var count = Math.floor(ver / 7) + 2;
+    var step = Math.ceil((size - 13) / (count * 2 - 2)) * 2;
+    var pos = [6];
+    for (var i = count - 2, p = size - 7; i >= 0; i--, p -= step) {
+      pos.splice(1, 0, p);
+    }
+    return pos;
+  }
+
+  function totalCodewords(ver) {
+    var size = ver * 4 + 17;
+    var rawBits = size * size - 192 - 2 * (size - 16) - 31;
+    if (ver >= 2) {
+      var k = Math.floor(ver / 7) + 2;
+      rawBits -= (k * k - 3) * 25 - (k - 2) * 10;
+    }
+    if (ver >= 7) rawBits -= 36;
+    return Math.floor(rawBits / 8);
+  }
+
+  function gfMul(a, b) {
+    var r = 0;
+    for (var i = 0; i < 8; i++) {
+      if (b & 1) r ^= a;
+      var hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1d;
+      b >>= 1;
+    }
+    return r;
+  }
+
+  function rsGenerator(deg) {
+    var poly = new Uint8Array(deg + 1);
+    poly[deg] = 1;
+    var root = 1;
+    for (var i = 0; i < deg; i++) {
+      for (var j = 0; j < deg; j++) {
+        poly[j] = gfMul(poly[j], root) ^ poly[j + 1];
+      }
+      poly[deg] = gfMul(poly[deg], root);
+      root = gfMul(root, 2);
+    }
+    return poly;
+  }
+
+  function rsRemainder(data, ecLen) {
+    var gen = rsGenerator(ecLen);
+    var rem = new Uint8Array(ecLen);
+    for (var i = 0; i < data.length; i++) {
+      var factor = data[i] ^ rem[0];
+      for (var j = 0; j < ecLen - 1; j++) rem[j] = rem[j + 1];
+      rem[ecLen - 1] = 0;
+      for (var j = 0; j < ecLen; j++) {
+        rem[j] ^= gfMul(gen[j + 1], factor);
+      }
+    }
+    return rem;
+  }
+
+  function encodeQr(text) {
+    var bytes = new TextEncoder().encode(text);
+    var ver = 0;
+    var dataCap = 0;
+    for (var v = 1; v < EC_M.length; v++) {
+      var tot = totalCodewords(v);
+      var cap = tot - EC_M[v][0] * EC_M[v][1];
+      var headerBits = 4 + (v <= 9 ? 8 : 16);
+      if (headerBits + bytes.length * 8 <= cap * 8) {
+        ver = v;
+        dataCap = cap;
+        break;
+      }
+    }
+    if (!ver) return null;
+
+    var bits = [];
+    function pushBits(val, len) {
+      for (var i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+    }
+    pushBits(0x4, 4); // Byte mode
+    pushBits(bytes.length, ver <= 9 ? 8 : 16);
+    for (var i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+    var capBits = dataCap * 8;
+    pushBits(0, Math.min(4, capBits - bits.length));
+    while (bits.length % 8 !== 0) bits.push(0);
+
+    var data = new Uint8Array(dataCap);
+    for (var i = 0; i < bits.length; i += 8) {
+      var b = 0;
+      for (var j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+      data[i >> 3] = b;
+    }
+    for (var idx = bits.length >> 3, pad = 0; idx < dataCap; idx++, pad ^= 1) {
+      data[idx] = pad === 0 ? 0xec : 0x11;
+    }
+
+    var ecPerBlock = EC_M[ver][0];
+    var numBlocks = EC_M[ver][1];
+    var totCw = totalCodewords(ver);
+    var shortLen = Math.floor(totCw / numBlocks);
+    var numShort = numBlocks - (totCw % numBlocks);
+    var shortDataLen = shortLen - ecPerBlock;
+
+    var blocks = [];
+    var eccs = [];
+    var offset = 0;
+    for (var bIdx = 0; bIdx < numBlocks; bIdx++) {
+      var len = shortDataLen + (bIdx < numShort ? 0 : 1);
+      var blk = data.subarray(offset, offset + len);
+      offset += len;
+      blocks.push(blk);
+      eccs.push(rsRemainder(blk, ecPerBlock));
+    }
+
+    var codewords = new Uint8Array(totCw);
+    var out = 0;
+    var maxDataLen = shortDataLen + (numShort < numBlocks ? 1 : 0);
+    for (var i = 0; i < maxDataLen; i++) {
+      for (var bIdx = 0; bIdx < numBlocks; bIdx++) {
+        if (i < blocks[bIdx].length) codewords[out++] = blocks[bIdx][i];
+      }
+    }
+    for (var i = 0; i < ecPerBlock; i++) {
+      for (var bIdx = 0; bIdx < numBlocks; bIdx++) {
+        codewords[out++] = eccs[bIdx][i];
+      }
+    }
+
+    var size = ver * 4 + 17;
+    var modules = new Uint8Array(size * size);
+    var isFunc = new Uint8Array(size * size);
+
+    function setFunc(x, y, dark) {
+      modules[y * size + x] = dark ? 1 : 0;
+      isFunc[y * size + x] = 1;
+    }
+
+    function drawFinder(cx, cy) {
+      for (var dy = -4; dy <= 4; dy++) {
+        for (var dx = -4; dx <= 4; dx++) {
+          var x = cx + dx, y = cy + dy;
+          if (x < 0 || y < 0 || x >= size || y >= size) continue;
+          var dist = Math.max(Math.abs(dx), Math.abs(dy));
+          setFunc(x, y, dist !== 2 && dist !== 4);
+        }
+      }
+    }
+
+    function drawAlignment(cx, cy) {
+      for (var dy = -2; dy <= 2; dy++) {
+        for (var dx = -2; dx <= 2; dx++) {
+          var dist = Math.max(Math.abs(dx), Math.abs(dy));
+          setFunc(cx + dx, cy + dy, dist !== 1);
+        }
+      }
+    }
+
+    for (var i = 0; i < size; i++) {
+      setFunc(6, i, (i & 1) === 0);
+      setFunc(i, 6, (i & 1) === 0);
+    }
+    drawFinder(3, 3);
+    drawFinder(size - 4, 3);
+    drawFinder(3, size - 4);
+
+    var align = alignmentPositions(ver);
+    for (var i = 0; i < align.length; i++) {
+      for (var j = 0; j < align.length; j++) {
+        if ((i === 0 && j === 0) ||
+            (i === 0 && j === align.length - 1) ||
+            (i === align.length - 1 && j === 0)) continue;
+        drawAlignment(align[i], align[j]);
+      }
+    }
+
+    function drawFormat(mask) {
+      // EC level M format bits = 00
+      var fmtData = mask; // (0 << 3) | mask
+      var rem = fmtData;
+      for (var i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+      var fmtBits = ((fmtData << 10) | rem) ^ 0x5412;
+
+      for (var i = 0; i <= 5; i++) setFunc(8, i, ((fmtBits >>> i) & 1) !== 0);
+      setFunc(8, 7, ((fmtBits >>> 6) & 1) !== 0);
+      setFunc(8, 8, ((fmtBits >>> 7) & 1) !== 0);
+      setFunc(7, 8, ((fmtBits >>> 8) & 1) !== 0);
+      for (var i = 9; i < 15; i++) setFunc(14 - i, 8, ((fmtBits >>> i) & 1) !== 0);
+
+      for (var i = 0; i < 8; i++) setFunc(size - 1 - i, 8, ((fmtBits >>> i) & 1) !== 0);
+      for (var i = 8; i < 15; i++) setFunc(8, size - 15 + i, ((fmtBits >>> i) & 1) !== 0);
+      setFunc(8, size - 8, true);
+    }
+
+    drawFormat(0);
+
+    if (ver >= 7) {
+      var rem = ver;
+      for (var i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+      var vBits = (ver << 12) | rem;
+      for (var i = 0; i < 18; i++) {
+        var dark = ((vBits >>> i) & 1) !== 0;
+        var a = size - 11 + (i % 3);
+        var b = Math.floor(i / 3);
+        setFunc(a, b, dark);
+        setFunc(b, a, dark);
+      }
+    }
+
+    // Place data codewords in upward/downward zigzag
+    var bitIdx = 0;
+    var totalBits = codewords.length * 8;
+    for (var right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (var vert = 0; vert < size; vert++) {
+        for (var j = 0; j < 2; j++) {
+          var x = right - j;
+          var upward = ((right + 1) & 2) === 0;
+          var y = upward ? size - 1 - vert : vert;
+          if (!isFunc[y * size + x]) {
+            var bit = 0;
+            if (bitIdx < totalBits) {
+              bit = (codewords[bitIdx >> 3] >>> (7 - (bitIdx & 7))) & 1;
+              bitIdx++;
+            }
+            modules[y * size + x] = bit;
+          }
+        }
+      }
+    }
+
+    function applyMask(mask) {
+      for (var y = 0; y < size; y++) {
+        for (var x = 0; x < size; x++) {
+          if (isFunc[y * size + x]) continue;
+          var inv = false;
+          switch (mask) {
+            case 0: inv = (x + y) % 2 === 0; break;
+            case 1: inv = y % 2 === 0; break;
+            case 2: inv = x % 3 === 0; break;
+            case 3: inv = (x + y) % 3 === 0; break;
+            case 4: inv = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0; break;
+            case 5: inv = ((x * y) % 2) + ((x * y) % 3) === 0; break;
+            case 6: inv = (((x * y) % 2) + ((x * y) % 3)) % 2 === 0; break;
+            case 7: inv = (((x + y) % 2) + ((x * y) % 3)) % 2 === 0; break;
+          }
+          if (inv) modules[y * size + x] ^= 1;
+        }
+      }
+    }
+
+    function finderPenalty(runHistory) {
+      var n = runHistory[1];
+      if (n <= 0 || runHistory[2] !== n || runHistory[3] !== n * 3 ||
+          runHistory[4] !== n || runHistory[5] !== n) return 0;
+      return (runHistory[0] >= n * 4 && runHistory[6] >= n ? 1 : 0) +
+             (runHistory[6] >= n * 4 && runHistory[0] >= n ? 1 : 0);
+    }
+
+    function penaltyScore() {
+      var score = 0;
+      // Adjacent runs & finder-like patterns in rows and columns
+      for (var pass = 0; pass < 2; pass++) {
+        for (var a = 0; a < size; a++) {
+          var runColor = -1;
+          var runLen = 0;
+          var hist = [0, 0, 0, 0, 0, 0, 0];
+          for (var b = 0; b < size; b++) {
+            var c = pass === 0 ? modules[a * size + b] : modules[b * size + a];
+            if (c === runColor) {
+              runLen++;
+              if (runLen === 5) score += 3;
+              else if (runLen > 5) score += 1;
+            } else {
+              if (runColor !== -1) {
+                hist.pop();
+                hist.unshift(runLen);
+                if (runColor === 0) score += finderPenalty(hist) * 40;
+              }
+              runColor = c;
+              runLen = 1;
+            }
+          }
+          hist.pop();
+          hist.unshift(runLen);
+          if (runColor === 0) {
+            score += finderPenalty(hist) * 40;
+          } else {
+            hist.pop();
+            hist.unshift(0);
+            score += finderPenalty(hist) * 40;
+          }
+        }
+      }
+      // 2x2 blocks
+      for (var y = 0; y < size - 1; y++) {
+        for (var x = 0; x < size - 1; x++) {
+          var v = modules[y * size + x];
+          if (v === modules[y * size + x + 1] &&
+              v === modules[(y + 1) * size + x] &&
+              v === modules[(y + 1) * size + x + 1]) {
+            score += 3;
+          }
+        }
+      }
+      // Balance of dark modules
+      var dark = 0;
+      for (var i = 0; i < modules.length; i++) dark += modules[i];
+      var k = Math.ceil(Math.abs(dark * 20 - size * size * 10) / (size * size)) - 1;
+      score += Math.max(0, k) * 10;
+      return score;
+    }
+
+    var bestMask = 0;
+    var bestScore = Infinity;
+    for (var m = 0; m < 8; m++) {
+      applyMask(m);
+      drawFormat(m);
+      var s = penaltyScore();
+      if (s < bestScore) {
+        bestScore = s;
+        bestMask = m;
+      }
+      applyMask(m);
+    }
+    applyMask(bestMask);
+    drawFormat(bestMask);
+
+    return { size: size, modules: modules };
+  }
+
+  function isValidSignalLinkUri(uri) {
+    return typeof uri === "string" &&
+      uri.indexOf("sgnl://linkdevice?") === 0 &&
+      uri.indexOf("uuid=") !== -1 &&
+      uri.indexOf("pub_key=") !== -1;
+  }
+
+  function decodeFragment() {
+    var raw = window.location.hash;
+    if (!raw || raw.length <= 1) return null;
+    try {
+      return decodeURIComponent(raw.slice(1));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  var canvas = document.getElementById("qr");
+  var caption = document.getElementById("caption");
+  var errorEl = document.getElementById("error");
+  var cachedUri = null;
+  var cachedQr = null;
+
+  function showError() {
+    canvas.hidden = true;
+    caption.hidden = true;
+    errorEl.hidden = false;
+  }
+
+  function drawQr(qr) {
+    var quiet = 4;
+    var total = qr.size + quiet * 2;
+    var availW = Math.max(total, window.innerWidth - 48);
+    var availH = Math.max(total, window.innerHeight - 104);
+    var scale = Math.max(1, Math.floor(Math.min(availW, availH) / total));
+    var px = total * scale;
+
+    canvas.width = px;
+    canvas.height = px;
+    canvas.style.width = px + "px";
+    canvas.style.height = px + "px";
+
+    var ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, px, px);
+    ctx.fillStyle = "#000000";
+    for (var y = 0; y < qr.size; y++) {
+      for (var x = 0; x < qr.size; x++) {
+        if (qr.modules[y * qr.size + x]) {
+          ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+        }
+      }
+    }
+
+    errorEl.hidden = true;
+    canvas.hidden = false;
+    caption.hidden = false;
+  }
+
+  function render() {
+    var uri = decodeFragment();
+    if (!isValidSignalLinkUri(uri)) {
+      cachedUri = null;
+      cachedQr = null;
+      showError();
+      return;
+    }
+    if (uri !== cachedUri) {
+      cachedUri = uri;
+      cachedQr = encodeQr(uri);
+    }
+    if (!cachedQr) {
+      showError();
+      return;
+    }
+    drawQr(cachedQr);
+  }
+
+  window.addEventListener("hashchange", render);
+  window.addEventListener("resize", render);
+  render();
+})();
+</script>
+</body>
+</html>
