@@ -1,7 +1,9 @@
 package com.sidephone.aviary.ui
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -59,10 +61,8 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
     }
     DisposableEffect(Unit) {
         onDispose {
-            val current = app.signalTransport.linkState.value
-            if (current !is SignalTransport.LinkState.Linked &&
-                current !is SignalTransport.LinkState.Registering
-            ) {
+            val changingConfigurations = context.findActivity()?.isChangingConfigurations == true
+            if (shouldCancelLinking(changingConfigurations, app.signalTransport.linkState.value)) {
                 app.signalTransport.cancelLinking()
             }
         }
@@ -199,6 +199,21 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
 }
 
 private const val SIGNAL_QR_LINK_PREFIX = "https://dennisshey.github.io/relay/link/#"
+
+/** True when leaving the screen should tear down an active linking session. */
+internal fun shouldCancelLinking(
+    changingConfigurations: Boolean,
+    state: SignalTransport.LinkState,
+): Boolean = !changingConfigurations &&
+    state !is SignalTransport.LinkState.Linked &&
+    state !is SignalTransport.LinkState.Registering
+
+/** Unwrap [ContextWrapper] layers to locate the hosting [Activity], or null if none. */
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext?.takeIf { it !== this }?.findActivity()
+    else -> null
+}
 
 /** QR box size in dp: fills column content width on compact/small phones, capped on larger screens. */
 internal fun signalQrSizeDp(maxWidthDp: Float, compact: Boolean): Float =
