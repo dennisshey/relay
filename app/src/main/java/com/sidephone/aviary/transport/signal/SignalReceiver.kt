@@ -60,6 +60,7 @@ class SignalReceiver(
     private val store: AviaryProtocolStore,
     private val pniStore: AviaryProtocolStore?,
     private val onConnected: (Boolean) -> Unit,
+    private val onAuthRejected: () -> Unit = {},
 ) {
     private val certificateValidator = CertificateValidator(TRUST_ROOTS.map {
         ECPublicKey(Base64.decode(it, Base64.NO_WRAP))
@@ -159,10 +160,31 @@ class SignalReceiver(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val httpCode = response?.code
+                    if (isSignalAuthRejected(httpCode)) {
+                        handleAuthRejected(webSocket, httpCode!!)
+                        return
+                    }
                     handleSocketDeath(webSocket, "failure: ${t.message}", t)
                 }
             },
         )
+    }
+
+    /** Stop retrying permanently when Signal rejects credentials (401/403 — device unlinked). */
+    private fun handleAuthRejected(ws: WebSocket, httpCode: Int) {
+        val shouldNotify = synchronized(this) {
+            if (socket !== ws || stopped) return
+            stopped = true
+            socket = null
+            reconnectJob?.cancel(); reconnectJob = null
+            keepAliveJob?.cancel(); keepAliveJob = null
+            true
+        }
+        if (shouldNotify) {
+            Log.w(TAG, "receive websocket rejected http=$httpCode; stopping")
+            onAuthRejected()
+        }
     }
 
     /** Retire only the currently active socket; late callbacks from old sockets are ignored. */
@@ -202,11 +224,12 @@ class SignalReceiver(
     }
 
     fun stop() {
-        stopped = true
-        reconnectJob?.cancel(); reconnectJob = null
-        keepAliveJob?.cancel(); keepAliveJob = null
-        val old = socket
-        socket = null
+        val old = synchronized(this) {
+            stopped = true
+            reconnectJob?.cancel(); reconnectJob = null
+            keepAliveJob?.cancel(); keepAliveJob = null
+            socket.also { socket = null }
+        }
         old?.close(1000, "stop")
     }
 
@@ -245,10 +268,7 @@ class SignalReceiver(
                 if (socket !== ws || stopped) return@launch
                 val inboundBefore = inboundSequence.get()
                 val requestId = keepAliveIds.incrementAndGet()
-                val req = MiniProto.Writer()
-                    .string(1, "GET").string(2, "/v1/keepalive").varint(4, requestId)
-                    .toByteArray()
-                val frame = MiniProto.Writer().varint(1, 1).bytes(2, req).toByteArray()
+                val frame = buildKeepAliveFrame(requestId)
                 if (!ws.send(frame.toByteString())) {
                     retireStaleSocket(ws, "keepalive send rejected")
                     return@launch
@@ -992,6 +1012,9 @@ class SignalReceiver(
         )
     }
 }
+
+/** True when Signal rejected the receive websocket handshake as unauthorized/unlinked. */
+internal fun isSignalAuthRejected(httpCode: Int?): Boolean = httpCode == 401 || httpCode == 403
 
 /** Unique externalId per attachment in a multi-attachment Signal DataMessage. */
 internal fun signalAttachmentExternalId(baseExternalId: String, index: Int): String =

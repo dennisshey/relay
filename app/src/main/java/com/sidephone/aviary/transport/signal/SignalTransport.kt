@@ -17,9 +17,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -30,6 +30,7 @@ import kotlinx.coroutines.sync.withLock
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Signal as a linked device (like Signal Desktop). Flow:
@@ -84,9 +85,21 @@ class SignalTransport(
         }
     }
 
-    private var linkJob: Job? = null
-    private var socket: WebSocket? = null
     private var receiver: SignalReceiver? = null
+    @Volatile private var authRejected = false
+
+    private val provisioning = ProvisioningSessionManager(
+        scope = scope,
+        openWebSocket = { listener ->
+            val request = Request.Builder()
+                .url("$PROVISIONING_WS/v1/websocket/provisioning/")
+                .header("User-Agent", USER_AGENT)
+                .build()
+            SignalTrust.okHttpClient(context).newWebSocket(request, listener)
+        },
+        onState = { _linkState.value = it },
+        onProvisionMessage = ::onProvisionMessage,
+    )
 
     /** libsignal state, shared by the receive and send paths. Built once linked, reset on restore. */
     @Volatile private var aciStoreCache: AviaryProtocolStore? = null
@@ -115,6 +128,8 @@ class SignalTransport(
     @Synchronized
     fun resetStoresForRestore() {
         stopReceiving()
+        authRejected = false
+        provisioning.cancel()
         qrServer.stop()
         aciStoreCache = null
         pniStoreCache = null
@@ -165,18 +180,36 @@ class SignalTransport(
     /** Opens the authenticated receive websocket. Idempotent and thread-safe. */
     @Synchronized
     fun startReceiving() {
-        if (!account.isRegistered || receiver != null) return
-        receiver = SignalReceiver(
+        if (!account.isRegistered || receiver != null || authRejected) return
+        lateinit var created: SignalReceiver
+        created = SignalReceiver(
             context, account, repo, scope, contactNames, avatarStore, mediaStore, aciStore(), pniStore(),
-        ) { connected ->
-            _status.value = if (connected) {
-                TransportStatus.Ready
-            } else {
-                TransportStatus.Linking(
-                    "Linked as device ${account.deviceId} for ${account.number} — reconnecting…"
-                )
-            }
-        }.also { it.start() }
+            onConnected = { connected ->
+                synchronized(this) {
+                    if (receiver !== created) return@synchronized
+                    _status.value = if (connected) {
+                        TransportStatus.Ready
+                    } else {
+                        TransportStatus.Linking(
+                            "Linked as device ${account.deviceId} for ${account.number} — reconnecting…"
+                        )
+                    }
+                }
+            },
+            onAuthRejected = {
+                synchronized(this) {
+                    if (receiver !== created) return@synchronized
+                    receiver = null
+                    authRejected = true
+                    _status.value = TransportStatus.NeedsSetup(UNLINKED_STATUS_MESSAGE)
+                    if (_linkState.value is LinkState.Linked) {
+                        _linkState.value = LinkState.Idle
+                    }
+                }
+            },
+        )
+        receiver = created
+        created.start()
     }
 
     @Synchronized
@@ -714,84 +747,14 @@ class SignalTransport(
     }
 
     fun beginLinking() {
-        // Always start a fresh session: Signal's provisioning UUID expires after a
-        // few minutes, so a reused socket would show a stale QR the primary phone
-        // rejects as "not valid". Tear down any prior attempt first.
-        socket?.close(1000, "restart")
-        socket = null
-        linkJob?.cancel()
-        _linkState.value = LinkState.Connecting
-        linkJob = scope.launch { runProvisioningSocket() }
+        stopReceiving()
+        provisioning.start()
     }
 
     fun cancelLinking() {
-        socket?.close(1000, "cancelled")
-        linkJob?.cancel()
+        provisioning.cancel()
         qrServer.stop()
         if (_linkState.value !is LinkState.Linked) _linkState.value = LinkState.Idle
-    }
-
-    private fun runProvisioningSocket() {
-        val crypto = ProvisioningCrypto()
-        val client = SignalTrust.okHttpClient(context)
-        val request = Request.Builder()
-            .url("$PROVISIONING_WS/v1/websocket/provisioning/")
-            .header("User-Agent", USER_AGENT)
-            .build()
-
-        socket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                runCatching { handleFrame(webSocket, bytes.toByteArray(), crypto) }
-                    .onFailure { e ->
-                        _linkState.value = LinkState.Failed(e.message ?: "provisioning error")
-                        webSocket.close(1000, null)
-                    }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (_linkState.value !is LinkState.Linked &&
-                    _linkState.value !is LinkState.Registering
-                ) {
-                    _linkState.value = LinkState.Failed(t.message ?: "connection failed")
-                }
-            }
-        })
-    }
-
-    private fun handleFrame(ws: WebSocket, frame: ByteArray, crypto: ProvisioningCrypto) {
-        val msg = MiniProto.parse(frame)
-        val requestBytes = MiniProto.bytesField(msg, 2) ?: return
-        val request = MiniProto.parse(requestBytes)
-        val path = MiniProto.stringField(request, 2) ?: return
-        val body = MiniProto.bytesField(request, 3)
-        val requestId = MiniProto.varintField(request, 4) ?: 0
-
-        when (path) {
-            "/v1/address" -> {
-                val uuid = MiniProto.stringField(MiniProto.parse(body ?: return), 1) ?: return
-                // Match signal-cli exactly: STANDARD base64 (not URL-safe) with padding
-                // stripped, then URL-encode both params. The primary phone decodes the
-                // pub_key with a strict standard base64 decoder that rejects '-'/'_', so
-                // URL-safe encoding here makes some QRs "invalid".
-                val pubKey = Base64.encodeToString(crypto.publicKeySignalEncoded(), Base64.NO_WRAP)
-                    .replace("=", "")
-                val qrUri = "sgnl://linkdevice?uuid=" +
-                    URLEncoder.encode(uuid, "UTF-8") +
-                    "&pub_key=" + URLEncoder.encode(pubKey, "UTF-8")
-                Log.i(TAG, "provisioning address received")
-                _linkState.value = LinkState.AwaitingScan(qrUri)
-            }
-
-            "/v1/message" -> {
-                val envelope = MiniProto.parse(body ?: return)
-                val theirKey = MiniProto.bytesField(envelope, 1) ?: return
-                val encrypted = MiniProto.bytesField(envelope, 2) ?: return
-                val plain = crypto.decryptEnvelope(theirKey, encrypted)
-                onProvisionMessage(MiniProto.parse(plain))
-                ws.close(1000, "done")
-            }
-        }
-        ackRequest(ws, requestId)
     }
 
     /**
@@ -826,6 +789,7 @@ class SignalTransport(
                     pniPrivate = pniPrivate,
                 )
             }.onSuccess {
+                authRejected = false
                 _linkState.value = LinkState.Linked(account.number ?: number, account.deviceId)
                 _status.value = TransportStatus.Linking(
                     "Linked as device ${account.deviceId} for ${account.number} — connecting…"
@@ -912,6 +876,403 @@ class SignalTransport(
         }.onFailure { Log.w(TAG, "one-time prekey upload failed", it) }
     }
 
+    companion object {
+        const val ID = "signal"
+        private const val TAG = "SignalProvision"
+        private const val PROVISIONING_WS = "wss://chat.signal.org"
+        private const val USER_AGENT = "Relay/0.1 (Android; linked-device)"
+        internal const val UNLINKED_STATUS_MESSAGE = "Signal unlinked this device. Link it again."
+        private val UUID_RE =
+            Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    }
+}
+
+internal const val MAX_OPEN_PROVISIONING_SESSIONS = 2
+internal const val MAX_PROVISIONING_FAILURES = 5
+internal const val PROVISIONING_ROTATE_INTERVAL_MS = 45_000L
+internal const val PROVISIONING_KEEPALIVE_INTERVAL_MS = 25_000L
+internal const val PROVISIONING_FAILED_MESSAGE =
+    "Couldn't reach Signal. Check the connection and try again."
+
+internal sealed interface ProvisioningCloseAction {
+    data object Ignore : ProvisioningCloseAction
+    data class Replace(val delayMs: Long, val consecutiveFailures: Int) : ProvisioningCloseAction
+    data class Fail(val message: String) : ProvisioningCloseAction
+}
+
+/**
+ * Given the currently open session IDs in creation order (oldest first), return the IDs
+ * to close before adding one more session so at most [maxOpen] stay open.
+ */
+internal fun provisioningSessionsToEvict(
+    openSessionIds: List<Long>,
+    maxOpen: Int = MAX_OPEN_PROVISIONING_SESSIONS,
+): List<Long> {
+    val excess = openSessionIds.size + 1 - maxOpen
+    return if (excess > 0) openSessionIds.take(excess) else emptyList()
+}
+
+/** Bounded exponential backoff for provisioning retries: 2s, 4s, 8s, 15s. */
+internal fun provisioningBackoffMs(consecutiveFailures: Int): Long {
+    if (consecutiveFailures <= 0) return 0L
+    val shift = (consecutiveFailures - 1).coerceAtMost(4)
+    return (2_000L shl shift).coerceAtMost(15_000L)
+}
+
+/** Decide how to react when provisioning session [closedId] closes or fails while awaiting scan. */
+internal fun onProvisioningSessionEnded(
+    closedId: Long,
+    newestId: Long?,
+    hadAddress: Boolean,
+    isFailure: Boolean,
+    consecutiveFailures: Int,
+    maxFailures: Int = MAX_PROVISIONING_FAILURES,
+    backoffMs: (Int) -> Long = ::provisioningBackoffMs,
+): ProvisioningCloseAction {
+    if (closedId != newestId) return ProvisioningCloseAction.Ignore
+    if (!isFailure && hadAddress) {
+        return ProvisioningCloseAction.Replace(delayMs = 0L, consecutiveFailures = 0)
+    }
+    val nextFailures = consecutiveFailures + 1
+    if (nextFailures >= maxFailures) {
+        return ProvisioningCloseAction.Fail(PROVISIONING_FAILED_MESSAGE)
+    }
+    return ProvisioningCloseAction.Replace(
+        delayMs = backoffMs(nextFailures),
+        consecutiveFailures = nextFailures,
+    )
+}
+
+/** Build a Signal WebSocketMessage REQUEST frame for `GET /v1/keepalive`. */
+internal fun buildKeepAliveFrame(requestId: Long): ByteArray {
+    val req = MiniProto.Writer()
+        .string(1, "GET")
+        .string(2, "/v1/keepalive")
+        .varint(4, requestId)
+        .toByteArray()
+    return MiniProto.Writer()
+        .varint(1, 1)
+        .bytes(2, req)
+        .toByteArray()
+}
+
+/** Build a Signal linked-device QR URI using standard unpadded Base64 + URL encoding. */
+internal fun buildSignalLinkUri(uuid: String, publicKeySignalEncoded: ByteArray): String {
+    // Match signal-cli exactly: STANDARD base64 (not URL-safe) with padding
+    // stripped, then URL-encode both params. The primary phone decodes the
+    // pub_key with a strict standard base64 decoder that rejects '-'/'_', so
+    // URL-safe encoding here makes some QRs "invalid".
+    val pubKey = java.util.Base64.getEncoder().withoutPadding()
+        .encodeToString(publicKeySignalEncoded)
+    return "sgnl://linkdevice?uuid=" +
+        URLEncoder.encode(uuid, "UTF-8") +
+        "&pub_key=" + URLEncoder.encode(pubKey, "UTF-8")
+}
+
+/**
+ * Manages Signal's provisioning websocket lifecycle:
+ * - Up to 2 open sessions (each with its own WebSocket, ProvisioningCrypto, and QR URI).
+ * - Periodic GET /v1/keepalive on every open session.
+ * - Periodic rotation (~45 s) while awaiting scan, keeping the previous socket open for overlap.
+ * - Accepts /v1/message on any open session, decrypts with that session's crypto, closes others.
+ * - Replaces the newest session if it closes/fails, with bounded retry backoff and failure limit.
+ * - Generation counter ignores late callbacks from superseded or cancelled attempts.
+ */
+internal class ProvisioningSessionManager(
+    private val scope: CoroutineScope,
+    private val openWebSocket: (WebSocketListener) -> WebSocket,
+    private val onState: (SignalTransport.LinkState) -> Unit,
+    private val onProvisionMessage: (List<MiniProto.Field>) -> Unit,
+    private val cryptoFactory: () -> ProvisioningCrypto = { ProvisioningCrypto() },
+    private val rotateIntervalMs: Long = PROVISIONING_ROTATE_INTERVAL_MS,
+    private val keepAliveIntervalMs: Long = PROVISIONING_KEEPALIVE_INTERVAL_MS,
+    private val backoffMs: (Int) -> Long = ::provisioningBackoffMs,
+    private val maxOpenSessions: Int = MAX_OPEN_PROVISIONING_SESSIONS,
+    private val maxFailures: Int = MAX_PROVISIONING_FAILURES,
+) {
+    private class Session(
+        val id: Long,
+        val generation: Long,
+        val crypto: ProvisioningCrypto,
+        @Volatile var webSocket: WebSocket? = null,
+        var keepAliveJob: Job? = null,
+        var qrUri: String? = null,
+    )
+
+    private val lock = Any()
+    private val sessions = ArrayList<Session>()
+    private var generation = 0L
+    private var nextSessionId = 0L
+    private var newestSessionId: Long? = null
+    private var consecutiveFailures = 0
+    private var rotationJob: Job? = null
+    private var retryJob: Job? = null
+    private val keepAliveIds = AtomicLong(0)
+
+    fun start() {
+        val gen: Long
+        val oldSockets: List<WebSocket>
+        synchronized(lock) {
+            gen = ++generation
+            oldSockets = clearAllLocked()
+            consecutiveFailures = 0
+        }
+        closeSockets(oldSockets, 1000, "restart")
+        onState(SignalTransport.LinkState.Connecting)
+        openSession(gen)
+    }
+
+    fun cancel() {
+        val oldSockets = synchronized(lock) {
+            generation++
+            clearAllLocked()
+        }
+        closeSockets(oldSockets, 1000, "cancelled")
+    }
+
+    private fun openSession(expectedGen: Long) {
+        val session: Session
+        val evictedSockets: List<WebSocket>
+        synchronized(lock) {
+            if (expectedGen != generation) return
+            val evictIds = provisioningSessionsToEvict(sessions.map { it.id }, maxOpenSessions).toSet()
+            evictedSockets = if (evictIds.isEmpty()) {
+                emptyList()
+            } else {
+                val evicted = sessions.filter { it.id in evictIds }
+                sessions.removeAll { it.id in evictIds }
+                evicted.mapNotNull {
+                    it.keepAliveJob?.cancel()
+                    it.keepAliveJob = null
+                    it.webSocket
+                }
+            }
+            session = Session(
+                id = ++nextSessionId,
+                generation = expectedGen,
+                crypto = cryptoFactory(),
+            )
+            sessions.add(session)
+            newestSessionId = session.id
+            retryJob?.cancel()
+            retryJob = null
+            scheduleRotationLocked(expectedGen)
+        }
+        closeSockets(evictedSockets, 1000, "rotated")
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                synchronized(lock) {
+                    if (session.generation != generation || sessions.none { it.id == session.id }) {
+                        webSocket.close(1000, "stale")
+                        return
+                    }
+                    session.webSocket = webSocket
+                    startKeepAliveLocked(session, webSocket)
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val active = synchronized(lock) {
+                    session.generation == generation && sessions.any { it.id == session.id }
+                }
+                if (!active) return
+                runCatching { handleFrame(session, webSocket, bytes.toByteArray()) }
+                    .onFailure { e ->
+                        val others = synchronized(lock) {
+                            if (session.generation != generation) return@onFailure
+                            generation++
+                            clearAllLocked().filter { it !== webSocket }
+                        }
+                        closeSockets(others, 1000, "error")
+                        onState(SignalTransport.LinkState.Failed(e.message ?: "provisioning error"))
+                        webSocket.close(1000, null)
+                    }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                handleSessionEnded(session, isFailure = false)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                handleSessionEnded(session, isFailure = true)
+            }
+        }
+
+        val ws = try {
+            openWebSocket(listener)
+        } catch (_: Throwable) {
+            handleSessionEnded(session, isFailure = true)
+            return
+        }
+
+        val stale = synchronized(lock) {
+            if (session.generation != generation || sessions.none { it.id == session.id }) {
+                true
+            } else {
+                session.webSocket = ws
+                false
+            }
+        }
+        if (stale) {
+            ws.close(1000, "stale")
+        }
+    }
+
+    private fun handleFrame(session: Session, ws: WebSocket, frame: ByteArray) {
+        val msg = MiniProto.parse(frame)
+        if (MiniProto.varintField(msg, 1) != 1L) return
+        val requestBytes = MiniProto.bytesField(msg, 2) ?: return
+        val request = MiniProto.parse(requestBytes)
+        val path = MiniProto.stringField(request, 2) ?: return
+        val body = MiniProto.bytesField(request, 3)
+        val requestId = MiniProto.varintField(request, 4) ?: 0L
+
+        when (path) {
+            "/v1/address" -> {
+                val uuid = MiniProto.stringField(MiniProto.parse(body ?: return), 1) ?: return
+                val qrUri = buildSignalLinkUri(uuid, session.crypto.publicKeySignalEncoded())
+                val shouldDisplay = synchronized(lock) {
+                    if (session.generation != generation || sessions.none { it.id == session.id }) {
+                        return
+                    }
+                    session.qrUri = qrUri
+                    consecutiveFailures = 0
+                    if (session.id == newestSessionId) {
+                        scheduleRotationLocked(session.generation)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ackRequest(ws, requestId)
+                if (shouldDisplay) {
+                    signalInfo("SignalProvision", "provisioning address received")
+                    onState(SignalTransport.LinkState.AwaitingScan(qrUri))
+                }
+            }
+
+            "/v1/message" -> {
+                val envelope = MiniProto.parse(body ?: return)
+                val theirKey = MiniProto.bytesField(envelope, 1) ?: return
+                val encrypted = MiniProto.bytesField(envelope, 2) ?: return
+                val others = synchronized(lock) {
+                    if (session.generation != generation || sessions.none { it.id == session.id }) {
+                        return
+                    }
+                    generation++
+                    clearAllLocked().filter { it !== ws }
+                }
+                closeSockets(others, 1000, "superseded")
+                ackRequest(ws, requestId)
+                ws.close(1000, "done")
+                try {
+                    val plain = session.crypto.decryptEnvelope(theirKey, encrypted)
+                    onProvisionMessage(MiniProto.parse(plain))
+                } catch (e: Exception) {
+                    onState(SignalTransport.LinkState.Failed(e.message ?: "provisioning error"))
+                }
+            }
+
+            else -> ackRequest(ws, requestId)
+        }
+    }
+
+    private fun handleSessionEnded(session: Session, isFailure: Boolean) {
+        val action: ProvisioningCloseAction
+        val remainingToClose: List<WebSocket>
+        val gen = session.generation
+        synchronized(lock) {
+            if (gen != generation) return
+            val removed = sessions.removeAll { it.id == session.id }
+            session.keepAliveJob?.cancel()
+            session.keepAliveJob = null
+            if (!removed) return
+
+            action = onProvisioningSessionEnded(
+                closedId = session.id,
+                newestId = newestSessionId,
+                hadAddress = session.qrUri != null,
+                isFailure = isFailure,
+                consecutiveFailures = consecutiveFailures,
+                maxFailures = maxFailures,
+                backoffMs = backoffMs,
+            )
+            when (action) {
+                ProvisioningCloseAction.Ignore -> {
+                    remainingToClose = emptyList()
+                }
+                is ProvisioningCloseAction.Replace -> {
+                    consecutiveFailures = action.consecutiveFailures
+                    newestSessionId = null
+                    rotationJob?.cancel()
+                    rotationJob = null
+                    remainingToClose = emptyList()
+                    retryJob?.cancel()
+                    retryJob = scope.launch {
+                        if (action.delayMs > 0L) delay(action.delayMs)
+                        openSession(gen)
+                    }
+                }
+                is ProvisioningCloseAction.Fail -> {
+                    generation++
+                    remainingToClose = clearAllLocked()
+                }
+            }
+        }
+        if (action is ProvisioningCloseAction.Fail) {
+            closeSockets(remainingToClose, 1000, "failed")
+            onState(SignalTransport.LinkState.Failed(action.message))
+        }
+    }
+
+    private fun startKeepAliveLocked(session: Session, ws: WebSocket) {
+        session.keepAliveJob?.cancel()
+        val gen = session.generation
+        session.keepAliveJob = scope.launch {
+            while (isActive) {
+                delay(keepAliveIntervalMs)
+                val stillOpen = synchronized(lock) {
+                    gen == generation && sessions.any { it.id == session.id && it.webSocket === ws }
+                }
+                if (!stillOpen) return@launch
+                val frame = buildKeepAliveFrame(keepAliveIds.incrementAndGet())
+                if (!ws.send(frame.toByteString())) return@launch
+            }
+        }
+    }
+
+    private fun scheduleRotationLocked(gen: Long) {
+        rotationJob?.cancel()
+        rotationJob = scope.launch {
+            delay(rotateIntervalMs)
+            openSession(gen)
+        }
+    }
+
+    private fun clearAllLocked(): List<WebSocket> {
+        rotationJob?.cancel(); rotationJob = null
+        retryJob?.cancel(); retryJob = null
+        val sockets = sessions.mapNotNull {
+            it.keepAliveJob?.cancel()
+            it.keepAliveJob = null
+            it.webSocket
+        }
+        sessions.clear()
+        newestSessionId = null
+        return sockets
+    }
+
+    private fun closeSockets(sockets: List<WebSocket>, code: Int, reason: String) {
+        for (ws in sockets) {
+            ws.close(code, reason)
+        }
+    }
+
     private fun ackRequest(ws: WebSocket, requestId: Long) {
         val response = MiniProto.Writer()
             .varint(1, requestId)
@@ -923,15 +1284,6 @@ class SignalTransport(
             .bytes(3, response)
             .toByteArray()
         ws.send(frame.toByteString())
-    }
-
-    companion object {
-        const val ID = "signal"
-        private const val TAG = "SignalProvision"
-        private const val PROVISIONING_WS = "wss://chat.signal.org"
-        private const val USER_AGENT = "Relay/0.1 (Android; linked-device)"
-        private val UUID_RE =
-            Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
     }
 }
 

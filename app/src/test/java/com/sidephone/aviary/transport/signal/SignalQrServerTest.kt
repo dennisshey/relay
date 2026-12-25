@@ -87,11 +87,18 @@ class SignalQrServerTest {
             assertEquals("close", get.headers["connection"])
             assertEquals(get.body.toByteArray(Charsets.UTF_8).size.toString(), get.headers["content-length"])
 
+            assertTrue(get.body.contains("<meta http-equiv=\"refresh\" content=\"30\">"))
+            val headSection = get.body.substringAfter("<head>").substringBefore("</head>")
+            assertTrue(headSection.contains("<meta http-equiv=\"refresh\" content=\"30\">"))
             assertTrue(get.body.contains("<title>Relay Signal QR code</title>"))
             assertTrue(get.body.contains("<svg "))
             assertTrue(get.body.contains("shape-rendering=\"crispEdges\""))
             assertTrue(get.body.contains("Scan with Signal: Settings, Linked devices, Link new device."))
             assertFalse(get.body.contains("<script", ignoreCase = true))
+            // No external requests/URLs (only the standard SVG XML namespace URI).
+            val bodyWithoutSvgNs = get.body.replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
+            assertFalse(bodyWithoutSvgNs.contains("http://", ignoreCase = true))
+            assertFalse(bodyWithoutSvgNs.contains("https://", ignoreCase = true))
             // URI must never leak as text/HTML.
             assertFalse(get.body.contains("sgnl://"))
             assertFalse(get.body.contains("3f2a9c1e-7b4d-4e8a-9f01-2c3d4e5f6a7b"))
@@ -365,6 +372,16 @@ class SignalQrServerTest {
             assertEquals(url1, holder.shareUrl.value)
             val html2 = sendRaw(port, "GET /$token HTTP/1.1\r\n\r\n").body
             assertNotEquals(html1, html2)
+
+            // Subsequent rotation -> still same token/port/URL, updated QR SVG again.
+            val awaiting3 = SignalTransport.LinkState.AwaitingScan(
+                "sgnl://linkdevice?uuid=22222222-3333-4444-5555-666666666666&pub_key=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+            )
+            holder.onLinkState(awaiting3)
+            assertEquals(url1, holder.shareUrl.value)
+            val html3 = sendRaw(port, "GET /$token HTTP/1.1\r\n\r\n").body
+            assertNotEquals(html2, html3)
+            assertTrue(html3.contains("<meta http-equiv=\"refresh\" content=\"30\">"))
 
             // Leaving AwaitingScan (e.g. Registering) stops server and clears URL.
             holder.onLinkState(SignalTransport.LinkState.Registering)
