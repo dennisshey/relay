@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -17,6 +18,8 @@ import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -87,11 +90,18 @@ class SignalQrServerTest {
             assertEquals("close", get.headers["connection"])
             assertEquals(get.body.toByteArray(Charsets.UTF_8).size.toString(), get.headers["content-length"])
 
+            assertTrue(get.body.contains("<meta http-equiv=\"refresh\" content=\"30\">"))
+            val headSection = get.body.substringAfter("<head>").substringBefore("</head>")
+            assertTrue(headSection.contains("<meta http-equiv=\"refresh\" content=\"30\">"))
             assertTrue(get.body.contains("<title>Relay Signal QR code</title>"))
             assertTrue(get.body.contains("<svg "))
             assertTrue(get.body.contains("shape-rendering=\"crispEdges\""))
             assertTrue(get.body.contains("Scan with Signal: Settings, Linked devices, Link new device."))
             assertFalse(get.body.contains("<script", ignoreCase = true))
+            // No external requests/URLs (only the standard SVG XML namespace URI).
+            val bodyWithoutSvgNs = get.body.replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
+            assertFalse(bodyWithoutSvgNs.contains("http://", ignoreCase = true))
+            assertFalse(bodyWithoutSvgNs.contains("https://", ignoreCase = true))
             // URI must never leak as text/HTML.
             assertFalse(get.body.contains("sgnl://"))
             assertFalse(get.body.contains("3f2a9c1e-7b4d-4e8a-9f01-2c3d4e5f6a7b"))
@@ -366,6 +376,16 @@ class SignalQrServerTest {
             val html2 = sendRaw(port, "GET /$token HTTP/1.1\r\n\r\n").body
             assertNotEquals(html1, html2)
 
+            // Subsequent rotation -> still same token/port/URL, updated QR SVG again.
+            val awaiting3 = SignalTransport.LinkState.AwaitingScan(
+                "sgnl://linkdevice?uuid=22222222-3333-4444-5555-666666666666&pub_key=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+            )
+            holder.onLinkState(awaiting3)
+            assertEquals(url1, holder.shareUrl.value)
+            val html3 = sendRaw(port, "GET /$token HTTP/1.1\r\n\r\n").body
+            assertNotEquals(html2, html3)
+            assertTrue(html3.contains("<meta http-equiv=\"refresh\" content=\"30\">"))
+
             // Leaving AwaitingScan (e.g. Registering) stops server and clears URL.
             holder.onLinkState(SignalTransport.LinkState.Registering)
             assertNull(holder.shareUrl.value)
@@ -428,6 +448,198 @@ class SignalQrServerTest {
         val holder = SignalQrServerHolder(scope = scope, retryIntervalMs = 50L, bindAddressProvider = { null })
         try {
             holder.onLinkState(SignalTransport.LinkState.AwaitingScan(realisticUri))
+            assertNull(holder.shareUrl.value)
+        } finally {
+            holder.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun coordinatorStaleCollectedAwaitingScanCannotRestartQrServerAfterCancel() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val holder = SignalQrServerHolder(scope = scope, bindAddressProvider = { loopback })
+        val applied = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val coordinator = LinkStateQrCoordinator(
+            qrOnState = { state ->
+                applied += state
+                holder.onLinkState(state)
+            },
+            qrStop = holder::stop,
+        )
+        try {
+            val awaitingReceived = CountDownLatch(1)
+            val allowCollectorSync = CountDownLatch(1)
+            val collectorDone = CountDownLatch(1)
+            val collectorJob = scope.launch {
+                coordinator.linkState.collect { emitted ->
+                    if (emitted is SignalTransport.LinkState.AwaitingScan) {
+                        awaitingReceived.countDown()
+                        assertTrue(allowCollectorSync.await(2, TimeUnit.SECONDS))
+                        coordinator.syncQrToCurrentState()
+                        collectorDone.countDown()
+                    }
+                }
+            }
+
+            coordinator.setState(SignalTransport.LinkState.AwaitingScan(realisticUri))
+            assertTrue("Collector never received AwaitingScan", awaitingReceived.await(2, TimeUnit.SECONDS))
+
+            // Cancel while collector is paused holding the stale AwaitingScan value.
+            val next = coordinator.cancelAndStopQr()
+            assertEquals(SignalTransport.LinkState.Idle, next)
+            assertEquals(SignalTransport.LinkState.Idle, coordinator.linkState.value)
+            assertNull(holder.shareUrl.value)
+
+            // Releasing the stale collector must apply the current Idle state, never restarting the server.
+            allowCollectorSync.countDown()
+            assertTrue("Collector never finished sync", collectorDone.await(2, TimeUnit.SECONDS))
+            assertNull("Stale AwaitingScan must not restart QR server", holder.shareUrl.value)
+            assertFalse(
+                "Stale AwaitingScan must never be passed to qrOnState after cancel: $applied",
+                applied.any { it is SignalTransport.LinkState.AwaitingScan },
+            )
+            collectorJob.cancel()
+
+            // Control case: without cancel, syncQrToCurrentState starts the real server and serves HTTP 200.
+            coordinator.setState(SignalTransport.LinkState.AwaitingScan(realisticUri))
+            coordinator.syncQrToCurrentState()
+            val url = holder.shareUrl.value
+            assertNotNull("Control case must start QR server", url)
+            val port = url!!.substringAfter("127.0.0.1:").substringBefore("/").toInt()
+            val token = url.substringAfterLast("/")
+            assertEquals("HTTP/1.1 200 OK", sendRaw(port, "GET /$token HTTP/1.1\r\n\r\n").statusLine)
+        } finally {
+            holder.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun coordinatorCancelWaitsForInFlightQrSyncAndStopsServer() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val holder = SignalQrServerHolder(scope = scope, bindAddressProvider = { loopback })
+        val syncEntered = CountDownLatch(1)
+        val allowSyncExit = CountDownLatch(1)
+        val coordinator = LinkStateQrCoordinator(
+            qrOnState = { state ->
+                holder.onLinkState(state)
+                if (state is SignalTransport.LinkState.AwaitingScan) {
+                    syncEntered.countDown()
+                    assertTrue(allowSyncExit.await(2, TimeUnit.SECONDS))
+                }
+            },
+            qrStop = holder::stop,
+        )
+        try {
+            coordinator.setState(SignalTransport.LinkState.AwaitingScan(realisticUri))
+            val syncError = AtomicReference<Throwable?>(null)
+            val syncThread = Thread {
+                try {
+                    coordinator.syncQrToCurrentState()
+                } catch (t: Throwable) {
+                    syncError.set(t)
+                }
+            }.apply { start() }
+
+            assertTrue("In-flight QR sync never entered qrOnState", syncEntered.await(2, TimeUnit.SECONDS))
+            val activeUrl = holder.shareUrl.value
+            assertNotNull(activeUrl)
+            val port = activeUrl!!.substringAfter("127.0.0.1:").substringBefore("/").toInt()
+
+            val cancelFinished = CountDownLatch(1)
+            val cancelError = AtomicReference<Throwable?>(null)
+            val cancelThread = Thread {
+                try {
+                    assertEquals(SignalTransport.LinkState.Idle, coordinator.cancelAndStopQr())
+                    cancelFinished.countDown()
+                } catch (t: Throwable) {
+                    cancelError.set(t)
+                }
+            }.apply { start() }
+
+            // Cancel must block until the in-flight qrOnState exits the coordinator lock.
+            assertFalse("cancelAndStopQr must serialize with in-flight sync", cancelFinished.await(100, TimeUnit.MILLISECONDS))
+
+            allowSyncExit.countDown()
+            assertTrue("cancelAndStopQr never completed", cancelFinished.await(2, TimeUnit.SECONDS))
+            syncThread.join(2_000L)
+            cancelThread.join(2_000L)
+            syncError.get()?.let { throw AssertionError("Sync thread threw", it) }
+            cancelError.get()?.let { throw AssertionError("Cancel thread threw", it) }
+
+            assertEquals(SignalTransport.LinkState.Idle, coordinator.linkState.value)
+            assertNull(holder.shareUrl.value)
+            var connected = false
+            try {
+                Socket("127.0.0.1", port).use { connected = true }
+            } catch (_: IOException) {
+                connected = false
+            }
+            assertFalse("QR server socket must be closed after serialized cancel", connected)
+        } finally {
+            holder.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun coordinatorBeginLinkingAndResetPreventStaleOverridesAndPreserveTerminalStatesOnCancel() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val holder = SignalQrServerHolder(scope = scope, bindAddressProvider = { loopback })
+        val applied = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val coordinator = LinkStateQrCoordinator(
+            qrOnState = { state ->
+                applied += state
+                holder.onLinkState(state)
+            },
+            qrStop = holder::stop,
+        )
+        val newUri =
+            "sgnl://linkdevice?uuid=11111111-2222-3333-4444-555555555555&pub_key=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        try {
+            // 1. beginLinking() transitions to Connecting and stops any prior QR server.
+            coordinator.setState(SignalTransport.LinkState.AwaitingScan(realisticUri))
+            coordinator.syncQrToCurrentState()
+            assertNotNull(holder.shareUrl.value)
+
+            coordinator.setState(SignalTransport.LinkState.Connecting)
+            coordinator.stopQrUnlessAwaitingScan()
+            assertNull(holder.shareUrl.value)
+
+            // A delayed collector sync after Connecting must see Connecting (stopped), not old AwaitingScan.
+            applied.clear()
+            coordinator.syncQrToCurrentState()
+            assertEquals(listOf<SignalTransport.LinkState>(SignalTransport.LinkState.Connecting), applied)
+            assertNull(holder.shareUrl.value)
+
+            // 2. If a fresh AwaitingScan already arrived before stopQrUnlessAwaitingScan(), do not tear it down.
+            coordinator.setState(SignalTransport.LinkState.AwaitingScan(newUri))
+            coordinator.syncQrToCurrentState()
+            val freshUrl = holder.shareUrl.value
+            assertNotNull(freshUrl)
+            coordinator.stopQrUnlessAwaitingScan()
+            assertEquals(freshUrl, holder.shareUrl.value)
+
+            // 3. cancelAndStopQr() preserves Registering and Linked while still stopping the QR server.
+            coordinator.setState(SignalTransport.LinkState.Registering)
+            assertEquals(SignalTransport.LinkState.Registering, coordinator.cancelAndStopQr())
+            assertEquals(SignalTransport.LinkState.Registering, coordinator.linkState.value)
+            assertNull(holder.shareUrl.value)
+
+            val linked = SignalTransport.LinkState.Linked("+15550100", 2)
+            coordinator.setState(linked)
+            assertEquals(linked, coordinator.cancelAndStopQr())
+            assertEquals(linked, coordinator.linkState.value)
+
+            // 4. resetAndStopQr() always resets to Idle and stops the server, and delayed sync stays Idle.
+            coordinator.setState(SignalTransport.LinkState.AwaitingScan(newUri))
+            coordinator.syncQrToCurrentState()
+            assertNotNull(holder.shareUrl.value)
+            coordinator.resetAndStopQr()
+            assertEquals(SignalTransport.LinkState.Idle, coordinator.linkState.value)
+            assertNull(holder.shareUrl.value)
+            coordinator.syncQrToCurrentState()
             assertNull(holder.shareUrl.value)
         } finally {
             holder.stop()
