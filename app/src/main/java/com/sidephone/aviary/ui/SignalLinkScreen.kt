@@ -1,6 +1,9 @@
 package com.sidephone.aviary.ui
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -19,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,6 +48,7 @@ import com.sidephone.aviary.transport.signal.SignalTransport
 @Composable
 fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
     val state by app.signalTransport.linkState.collectAsState()
+    val shareUrl by app.signalTransport.qrShareUrl.collectAsState()
     val context = LocalContext.current
     val compact = isCompactWidth()
     var openError by remember { mutableStateOf<String?>(null) }
@@ -56,10 +61,8 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
     }
     DisposableEffect(Unit) {
         onDispose {
-            val current = app.signalTransport.linkState.value
-            if (current !is SignalTransport.LinkState.Linked &&
-                current !is SignalTransport.LinkState.Registering
-            ) {
+            val changingConfigurations = context.findActivity()?.isChangingConfigurations == true
+            if (shouldCancelLinking(changingConfigurations, app.signalTransport.linkState.value)) {
                 app.signalTransport.cancelLinking()
             }
         }
@@ -70,7 +73,7 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
         topBar = { SimpleTopBar(title = "Link Signal", onBack = onBack) },
     ) { padding ->
         BoxWithConstraints(Modifier.padding(padding).fillMaxSize()) {
-            val qrSize = minOf(maxWidth - 32.dp, maxHeight * 0.28f, 140.dp).coerceAtLeast(84.dp)
+            val qrSize = signalQrSizeDp(maxWidth.value, compact).dp
             Column(
                 Modifier
                     .fillMaxSize()
@@ -129,6 +132,15 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
                                 .background(Color.White, RoundedCornerShape(10.dp))
                                 .padding(8.dp),
                         )
+                        shareUrl?.let { url ->
+                            Spacer(Modifier.size(if (compact) 10.dp else 12.dp))
+                            OutlinedButton(
+                                onClick = { shareLink(context, url) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Share link")
+                            }
+                        }
                         Spacer(Modifier.size(10.dp))
                         Text(
                             "On another phone: Signal → Settings → Linked devices → Link new device.",
@@ -185,9 +197,42 @@ fun SignalLinkScreen(app: RelayApp, onBack: () -> Unit) {
     }
 }
 
+/** True when leaving the screen should tear down an active linking session. */
+internal fun shouldCancelLinking(
+    changingConfigurations: Boolean,
+    state: SignalTransport.LinkState,
+): Boolean = !changingConfigurations &&
+    state !is SignalTransport.LinkState.Linked &&
+    state !is SignalTransport.LinkState.Registering
+
+/** Unwrap [ContextWrapper] layers to locate the hosting [Activity], or null if none. */
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext?.takeIf { it !== this }?.findActivity()
+    else -> null
+}
+
+/** QR box size in dp: fills column content width on compact/small phones, capped on larger screens. */
+internal fun signalQrSizeDp(maxWidthDp: Float, compact: Boolean): Float =
+    minOf(maxWidthDp - if (compact) 24f else 32f, 280f).coerceAtLeast(84f)
+
 /** True if [uri] is a valid Signal linked-device deep link (`sgnl://linkdevice?uuid=...&pub_key=...`). */
 internal fun isValidSignalLinkUri(uri: String): Boolean =
     uri.startsWith("sgnl://linkdevice?") && uri.contains("uuid=") && uri.contains("pub_key=")
+
+/** Share a plain-text link via the system share sheet. */
+private fun shareLink(context: Context, link: String) {
+    runCatching {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, link)
+        }
+        context.startActivity(
+            Intent.createChooser(intent, "Share link")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+}
 
 private fun qrBitmap(content: String, sizePx: Int): Bitmap {
     val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
