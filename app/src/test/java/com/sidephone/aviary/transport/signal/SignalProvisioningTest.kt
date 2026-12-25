@@ -140,6 +140,60 @@ class SignalProvisioningTest {
         assertFalse(isSignalAuthRejected(404))
     }
 
+    @Test
+    fun isLinkingInProgressMatchesOnlyActiveLinkingStates() {
+        val awaiting = SignalTransport.LinkState.AwaitingScan("sgnl://linkdevice?uuid=u&pub_key=k")
+        val linked = SignalTransport.LinkState.Linked("+15550100", 2)
+        val failed = SignalTransport.LinkState.Failed("timeout")
+
+        assertTrue(isLinkingInProgress(SignalTransport.LinkState.Connecting))
+        assertTrue(isLinkingInProgress(awaiting))
+        assertTrue(isLinkingInProgress(SignalTransport.LinkState.Registering))
+
+        assertFalse(isLinkingInProgress(SignalTransport.LinkState.Idle))
+        assertFalse(isLinkingInProgress(linked))
+        assertFalse(isLinkingInProgress(failed))
+    }
+
+    @Test
+    fun shouldResumeReceivingAfterLinkingResumesOnlyOnIdleOrFailedWhenRegisteredAndNotRejected() {
+        val awaiting = SignalTransport.LinkState.AwaitingScan("sgnl://linkdevice?uuid=u&pub_key=k")
+        val linked = SignalTransport.LinkState.Linked("+15550100", 2)
+        val failed = SignalTransport.LinkState.Failed("registration failed")
+        val allStates = listOf(
+            SignalTransport.LinkState.Idle,
+            SignalTransport.LinkState.Connecting,
+            awaiting,
+            SignalTransport.LinkState.Registering,
+            linked,
+            failed,
+        )
+
+        // Registered and not auth-rejected: resume only on Idle (cancelled) and Failed.
+        assertTrue(shouldResumeReceivingAfterLinking(SignalTransport.LinkState.Idle, isRegistered = true, authRejected = false))
+        assertTrue(shouldResumeReceivingAfterLinking(failed, isRegistered = true, authRejected = false))
+        assertFalse(shouldResumeReceivingAfterLinking(SignalTransport.LinkState.Connecting, isRegistered = true, authRejected = false))
+        assertFalse(shouldResumeReceivingAfterLinking(awaiting, isRegistered = true, authRejected = false))
+        assertFalse(shouldResumeReceivingAfterLinking(SignalTransport.LinkState.Registering, isRegistered = true, authRejected = false))
+        assertFalse(shouldResumeReceivingAfterLinking(linked, isRegistered = true, authRejected = false))
+
+        // Unregistered: never resume.
+        for (state in allStates) {
+            assertFalse(
+                "Unregistered account must not resume for $state",
+                shouldResumeReceivingAfterLinking(state, isRegistered = false, authRejected = false),
+            )
+        }
+
+        // Auth-rejected (401/403): never resume even if registered.
+        for (state in allStates) {
+            assertFalse(
+                "Auth-rejected account must not resume for $state",
+                shouldResumeReceivingAfterLinking(state, isRegistered = true, authRejected = true),
+            )
+        }
+    }
+
     // ---- ProvisioningSessionManager lifecycle tests ----
 
     @Test

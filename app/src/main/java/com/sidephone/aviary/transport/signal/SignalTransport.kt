@@ -97,7 +97,7 @@ class SignalTransport(
                 .build()
             SignalTrust.okHttpClient(context).newWebSocket(request, listener)
         },
-        onState = { _linkState.value = it },
+        onState = ::onLinkStateChanged,
         onProvisionMessage = ::onProvisionMessage,
     )
 
@@ -131,6 +131,7 @@ class SignalTransport(
         authRejected = false
         provisioning.cancel()
         qrServer.stop()
+        _linkState.value = LinkState.Idle
         aciStoreCache = null
         pniStoreCache = null
     }
@@ -180,7 +181,7 @@ class SignalTransport(
     /** Opens the authenticated receive websocket. Idempotent and thread-safe. */
     @Synchronized
     fun startReceiving() {
-        if (!account.isRegistered || receiver != null || authRejected) return
+        if (!account.isRegistered || receiver != null || authRejected || isLinkingInProgress(_linkState.value)) return
         lateinit var created: SignalReceiver
         created = SignalReceiver(
             context, account, repo, scope, contactNames, avatarStore, mediaStore, aciStore(), pniStore(),
@@ -747,6 +748,7 @@ class SignalTransport(
     }
 
     fun beginLinking() {
+        _linkState.value = LinkState.Connecting
         stopReceiving()
         provisioning.start()
     }
@@ -754,7 +756,22 @@ class SignalTransport(
     fun cancelLinking() {
         provisioning.cancel()
         qrServer.stop()
-        if (_linkState.value !is LinkState.Linked) _linkState.value = LinkState.Idle
+        val current = _linkState.value
+        val next = if (current !is LinkState.Linked && current !is LinkState.Registering) {
+            LinkState.Idle.also { _linkState.value = it }
+        } else {
+            current
+        }
+        if (shouldResumeReceivingAfterLinking(next, account.isRegistered, authRejected)) {
+            startReceiving()
+        }
+    }
+
+    private fun onLinkStateChanged(state: LinkState) {
+        _linkState.value = state
+        if (shouldResumeReceivingAfterLinking(state, account.isRegistered, authRejected)) {
+            startReceiving()
+        }
     }
 
     /**
@@ -796,8 +813,9 @@ class SignalTransport(
                 )
                 startReceiving()
             }.onFailure { e ->
-                _linkState.value = LinkState.Failed(e.message ?: "registration failed")
-                _status.value = TransportStatus.Error(e.message ?: "registration failed")
+                val message = e.message ?: "registration failed"
+                _status.value = TransportStatus.Error(message)
+                onLinkStateChanged(LinkState.Failed(message))
             }
         }
     }
@@ -898,6 +916,40 @@ internal sealed interface ProvisioningCloseAction {
     data object Ignore : ProvisioningCloseAction
     data class Replace(val delayMs: Long, val consecutiveFailures: Int) : ProvisioningCloseAction
     data class Fail(val message: String) : ProvisioningCloseAction
+}
+
+/** Whether a Signal linking attempt is currently in progress. */
+internal fun isLinkingInProgress(state: SignalTransport.LinkState): Boolean = when (state) {
+    SignalTransport.LinkState.Connecting,
+    is SignalTransport.LinkState.AwaitingScan,
+    SignalTransport.LinkState.Registering -> true
+    SignalTransport.LinkState.Idle,
+    is SignalTransport.LinkState.Linked,
+    is SignalTransport.LinkState.Failed -> false
+}
+
+/**
+ * Whether to resume the authenticated receive websocket when linking ends in [state]
+ * (cancelled to [SignalTransport.LinkState.Idle] or ended in [SignalTransport.LinkState.Failed]).
+ *
+ * Never resumes while linking is in progress, after [SignalTransport.LinkState.Linked]
+ * (which starts receiving on its own success path), when the account is unregistered, or
+ * after a 401/403 auth rejection.
+ */
+internal fun shouldResumeReceivingAfterLinking(
+    state: SignalTransport.LinkState,
+    isRegistered: Boolean,
+    authRejected: Boolean,
+): Boolean {
+    if (!isRegistered || authRejected) return false
+    return when (state) {
+        SignalTransport.LinkState.Idle,
+        is SignalTransport.LinkState.Failed -> true
+        SignalTransport.LinkState.Connecting,
+        is SignalTransport.LinkState.AwaitingScan,
+        SignalTransport.LinkState.Registering,
+        is SignalTransport.LinkState.Linked -> false
+    }
 }
 
 /**
