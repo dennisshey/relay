@@ -25,8 +25,10 @@ import org.junit.Test
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
@@ -456,6 +458,409 @@ class SignalProvisioningTest {
         }
     }
 
+    @Test
+    fun addressCancelDuringAckDoesNotEmitLateAwaitingScan() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sockets = CopyOnWriteArrayList<FakeWebSocket>()
+        val states = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val manager = ProvisioningSessionManager(
+            scope = scope,
+            openWebSocket = { listener -> FakeWebSocket(listener).also { sockets += it } },
+            onState = { states += it },
+            onProvisionMessage = {},
+            rotateIntervalMs = 10_000L,
+            keepAliveIntervalMs = 10_000L,
+        )
+        try {
+            manager.start()
+            awaitCondition { sockets.size == 1 }
+            val ws = sockets[0]
+            ws.deliverOpen()
+
+            val ackEntered = CountDownLatch(1)
+            val allowAckFinish = CountDownLatch(1)
+            ws.sendHook = {
+                ackEntered.countDown()
+                assertTrue("Timed out waiting to release ack", allowAckFinish.await(2, TimeUnit.SECONDS))
+            }
+
+            val workerError = AtomicReference<Throwable?>(null)
+            val worker = Thread {
+                try {
+                    ws.deliverMessage(addressFrame("uuid-cancelled", 1L))
+                } catch (t: Throwable) {
+                    workerError.set(t)
+                }
+            }.apply { start() }
+
+            assertTrue("Handler never reached ackRequest", ackEntered.await(2, TimeUnit.SECONDS))
+            manager.cancel()
+            states += SignalTransport.LinkState.Idle
+            allowAckFinish.countDown()
+            worker.join(2_000L)
+            assertFalse("Worker thread did not finish", worker.isAlive)
+            workerError.get()?.let { throw AssertionError("Worker threw", it) }
+
+            assertFalse(
+                "Cancelled attempt must not emit late AwaitingScan: $states",
+                states.any { it is SignalTransport.LinkState.AwaitingScan },
+            )
+            assertEquals(SignalTransport.LinkState.Idle, states.last())
+        } finally {
+            manager.cancel()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun addressRestartDuringAckDoesNotEmitStaleAwaitingScan() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sockets = CopyOnWriteArrayList<FakeWebSocket>()
+        val states = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val manager = ProvisioningSessionManager(
+            scope = scope,
+            openWebSocket = { listener -> FakeWebSocket(listener).also { sockets += it } },
+            onState = { states += it },
+            onProvisionMessage = {},
+            rotateIntervalMs = 10_000L,
+            keepAliveIntervalMs = 10_000L,
+        )
+        try {
+            manager.start()
+            awaitCondition { sockets.size == 1 }
+            val oldWs = sockets[0]
+            oldWs.deliverOpen()
+
+            val ackEntered = CountDownLatch(1)
+            val allowAckFinish = CountDownLatch(1)
+            oldWs.sendHook = {
+                ackEntered.countDown()
+                assertTrue("Timed out waiting to release ack", allowAckFinish.await(2, TimeUnit.SECONDS))
+            }
+
+            val workerError = AtomicReference<Throwable?>(null)
+            val worker = Thread {
+                try {
+                    oldWs.deliverMessage(addressFrame("uuid-stale", 1L))
+                } catch (t: Throwable) {
+                    workerError.set(t)
+                }
+            }.apply { start() }
+
+            assertTrue("Handler never reached ackRequest", ackEntered.await(2, TimeUnit.SECONDS))
+
+            // Restart into a new attempt and deliver its fresh QR before releasing the old ack.
+            manager.start()
+            awaitCondition { sockets.size == 2 }
+            val newWs = sockets[1]
+            newWs.deliverOpen()
+            newWs.deliverMessage(addressFrame("uuid-fresh", 2L))
+            awaitCondition {
+                val last = states.lastOrNull()
+                last is SignalTransport.LinkState.AwaitingScan && last.uri.contains("uuid-fresh")
+            }
+
+            allowAckFinish.countDown()
+            worker.join(2_000L)
+            assertFalse("Worker thread did not finish", worker.isAlive)
+            workerError.get()?.let { throw AssertionError("Worker threw", it) }
+
+            assertFalse(
+                "Stale AwaitingScan must not be emitted: $states",
+                states.any { it is SignalTransport.LinkState.AwaitingScan && it.uri.contains("uuid-stale") },
+            )
+            val last = states.last()
+            assertTrue("Expected fresh AwaitingScan last, got $last", last is SignalTransport.LinkState.AwaitingScan && last.uri.contains("uuid-fresh"))
+        } finally {
+            manager.cancel()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun messageCancelDuringAckDoesNotInvokeProvisionCallback() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sockets = CopyOnWriteArrayList<FakeWebSocket>()
+        val cryptos = CopyOnWriteArrayList<ProvisioningCrypto>()
+        val states = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val received = CopyOnWriteArrayList<List<MiniProto.Field>>()
+        val manager = ProvisioningSessionManager(
+            scope = scope,
+            openWebSocket = { listener -> FakeWebSocket(listener).also { sockets += it } },
+            onState = { states += it },
+            onProvisionMessage = { pm ->
+                received += pm
+                states += SignalTransport.LinkState.Registering
+            },
+            cryptoFactory = { ProvisioningCrypto().also { cryptos += it } },
+            rotateIntervalMs = 10_000L,
+            keepAliveIntervalMs = 10_000L,
+        )
+        try {
+            manager.start()
+            awaitCondition { sockets.size == 1 }
+            val ws = sockets[0]
+            ws.deliverOpen()
+            ws.deliverMessage(addressFrame("uuid-1", 1L))
+            awaitCondition { states.lastOrNull() is SignalTransport.LinkState.AwaitingScan }
+
+            val ackEntered = CountDownLatch(1)
+            val allowAckFinish = CountDownLatch(1)
+            ws.sendHook = {
+                ackEntered.countDown()
+                assertTrue("Timed out waiting to release ack", allowAckFinish.await(2, TimeUnit.SECONDS))
+            }
+
+            val payload = MiniProto.Writer()
+                .string(3, "+15550199")
+                .string(4, "prov-code-cancel")
+                .toByteArray()
+            val msgFrame = encryptedProvisionMessageFrame(
+                recipientPubSignalEncoded = cryptos[0].publicKeySignalEncoded(),
+                plaintext = payload,
+                requestId = 2L,
+            )
+
+            val workerError = AtomicReference<Throwable?>(null)
+            val worker = Thread {
+                try {
+                    ws.deliverMessage(msgFrame)
+                } catch (t: Throwable) {
+                    workerError.set(t)
+                }
+            }.apply { start() }
+
+            assertTrue("Handler never reached ackRequest", ackEntered.await(2, TimeUnit.SECONDS))
+            manager.cancel()
+            states += SignalTransport.LinkState.Idle
+            allowAckFinish.countDown()
+            worker.join(2_000L)
+            assertFalse("Worker thread did not finish", worker.isAlive)
+            workerError.get()?.let { throw AssertionError("Worker threw", it) }
+
+            assertTrue("onProvisionMessage must not be called after cancel", received.isEmpty())
+            assertFalse("Registering must not be emitted after cancel: $states", states.any { it is SignalTransport.LinkState.Registering })
+            assertFalse("Failed must not be emitted after cancel: $states", states.any { it is SignalTransport.LinkState.Failed })
+            assertEquals(SignalTransport.LinkState.Idle, states.last())
+        } finally {
+            manager.cancel()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun messageDecryptFailureAfterCancelDoesNotEmitFailed() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sockets = CopyOnWriteArrayList<FakeWebSocket>()
+        val cryptos = CopyOnWriteArrayList<ProvisioningCrypto>()
+        val states = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val received = CopyOnWriteArrayList<List<MiniProto.Field>>()
+        val manager = ProvisioningSessionManager(
+            scope = scope,
+            openWebSocket = { listener -> FakeWebSocket(listener).also { sockets += it } },
+            onState = { states += it },
+            onProvisionMessage = { received += it },
+            cryptoFactory = { ProvisioningCrypto().also { cryptos += it } },
+            rotateIntervalMs = 10_000L,
+            keepAliveIntervalMs = 10_000L,
+        )
+        try {
+            manager.start()
+            awaitCondition { sockets.size == 1 }
+            val ws = sockets[0]
+            ws.deliverOpen()
+            ws.deliverMessage(addressFrame("uuid-1", 1L))
+            awaitCondition { states.lastOrNull() is SignalTransport.LinkState.AwaitingScan }
+
+            val ackEntered = CountDownLatch(1)
+            val allowAckFinish = CountDownLatch(1)
+            ws.sendHook = {
+                ackEntered.countDown()
+                assertTrue("Timed out waiting to release ack", allowAckFinish.await(2, TimeUnit.SECONDS))
+            }
+
+            // Corrupted ciphertext triggers decryptEnvelope failure.
+            val badEnvelope = MiniProto.Writer()
+                .bytes(1, cryptos[0].publicKeySignalEncoded())
+                .bytes(2, ByteArray(64) { 0x42 })
+                .toByteArray()
+            val badReq = MiniProto.Writer()
+                .string(1, "PUT")
+                .string(2, "/v1/message")
+                .bytes(3, badEnvelope)
+                .varint(4, 3L)
+                .toByteArray()
+            val badFrame = MiniProto.Writer().varint(1, 1).bytes(2, badReq).toByteArray().toByteString()
+
+            val workerError = AtomicReference<Throwable?>(null)
+            val worker = Thread {
+                try {
+                    ws.deliverMessage(badFrame)
+                } catch (t: Throwable) {
+                    workerError.set(t)
+                }
+            }.apply { start() }
+
+            assertTrue("Handler never reached ackRequest", ackEntered.await(2, TimeUnit.SECONDS))
+            manager.cancel()
+            states += SignalTransport.LinkState.Idle
+            allowAckFinish.countDown()
+            worker.join(2_000L)
+            assertFalse("Worker thread did not finish", worker.isAlive)
+            workerError.get()?.let { throw AssertionError("Worker threw", it) }
+
+            assertTrue("onProvisionMessage must not be called", received.isEmpty())
+            assertFalse("Failed must not be emitted after cancel: $states", states.any { it is SignalTransport.LinkState.Failed })
+            assertEquals(SignalTransport.LinkState.Idle, states.last())
+        } finally {
+            manager.cancel()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun addressAndMessageControlCasesWithoutCancelStillEmitAndDeliver() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sockets = CopyOnWriteArrayList<FakeWebSocket>()
+        val cryptos = CopyOnWriteArrayList<ProvisioningCrypto>()
+        val states = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val received = CopyOnWriteArrayList<List<MiniProto.Field>>()
+        val manager = ProvisioningSessionManager(
+            scope = scope,
+            openWebSocket = { listener -> FakeWebSocket(listener).also { sockets += it } },
+            onState = { states += it },
+            onProvisionMessage = { received += it },
+            cryptoFactory = { ProvisioningCrypto().also { cryptos += it } },
+            rotateIntervalMs = 10_000L,
+            keepAliveIntervalMs = 10_000L,
+        )
+        try {
+            manager.start()
+            awaitCondition { sockets.size == 1 }
+            val ws = sockets[0]
+            ws.deliverOpen()
+
+            // Control case 1: /v1/address pauses in ackRequest, no cancel -> emits AwaitingScan.
+            val addrEntered = CountDownLatch(1)
+            val addrRelease = CountDownLatch(1)
+            ws.sendHook = {
+                addrEntered.countDown()
+                assertTrue(addrRelease.await(2, TimeUnit.SECONDS))
+            }
+            val addrWorker = Thread { ws.deliverMessage(addressFrame("uuid-control", 1L)) }.apply { start() }
+            assertTrue(addrEntered.await(2, TimeUnit.SECONDS))
+            addrRelease.countDown()
+            addrWorker.join(2_000L)
+            assertFalse(addrWorker.isAlive)
+            val lastAfterAddr = states.last()
+            assertTrue(
+                "Expected AwaitingScan for uuid-control, got $lastAfterAddr",
+                lastAfterAddr is SignalTransport.LinkState.AwaitingScan && lastAfterAddr.uri.contains("uuid-control"),
+            )
+
+            // Control case 2: /v1/message pauses in ackRequest, no cancel -> invokes onProvisionMessage.
+            val msgEntered = CountDownLatch(1)
+            val msgRelease = CountDownLatch(1)
+            ws.sendHook = {
+                msgEntered.countDown()
+                assertTrue(msgRelease.await(2, TimeUnit.SECONDS))
+            }
+            val payload = MiniProto.Writer()
+                .string(3, "+15550177")
+                .string(4, "prov-code-ok")
+                .toByteArray()
+            val msgFrame = encryptedProvisionMessageFrame(
+                recipientPubSignalEncoded = cryptos[0].publicKeySignalEncoded(),
+                plaintext = payload,
+                requestId = 2L,
+            )
+            val msgWorker = Thread { ws.deliverMessage(msgFrame) }.apply { start() }
+            assertTrue(msgEntered.await(2, TimeUnit.SECONDS))
+            msgRelease.countDown()
+            msgWorker.join(2_000L)
+            assertFalse(msgWorker.isAlive)
+            assertEquals(1, received.size)
+            assertEquals("+15550177", MiniProto.stringField(received[0], 3))
+            assertEquals("prov-code-ok", MiniProto.stringField(received[0], 4))
+        } finally {
+            manager.cancel()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sessionEndedAndMessageFailureCancelDuringCloseDoNotEmitFailed() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sockets = CopyOnWriteArrayList<FakeWebSocket>()
+        val states = CopyOnWriteArrayList<SignalTransport.LinkState>()
+        val manager = ProvisioningSessionManager(
+            scope = scope,
+            openWebSocket = { listener -> FakeWebSocket(listener).also { sockets += it } },
+            onState = { states += it },
+            onProvisionMessage = {},
+            rotateIntervalMs = 50L,
+            keepAliveIntervalMs = 10_000L,
+            maxFailures = 1,
+        )
+        try {
+            // 1. handleSessionEnded Fail window: older socket blocks in close("failed") while cancel() runs.
+            manager.start()
+            awaitCondition { sockets.size >= 2 }
+            val olderWs = sockets[0]
+            val newestWs = sockets[1]
+            olderWs.deliverOpen()
+            newestWs.deliverOpen()
+
+            val failCloseEntered = CountDownLatch(1)
+            val allowFailClose = CountDownLatch(1)
+            olderWs.closeHook = { _, reason ->
+                if (reason == "failed") {
+                    failCloseEntered.countDown()
+                    assertTrue(allowFailClose.await(2, TimeUnit.SECONDS))
+                }
+            }
+
+            val failWorker = Thread { newestWs.deliverFailure(IOException("network down")) }.apply { start() }
+            assertTrue("handleSessionEnded never closed remaining sockets", failCloseEntered.await(2, TimeUnit.SECONDS))
+            manager.cancel()
+            states += SignalTransport.LinkState.Idle
+            allowFailClose.countDown()
+            failWorker.join(2_000L)
+            assertFalse(failWorker.isAlive)
+            assertFalse("Stale Failed from handleSessionEnded must be suppressed: $states", states.any { it is SignalTransport.LinkState.Failed })
+
+            // 2. onMessage onFailure window: malformed frame closes socket while cancel() runs.
+            val beforeStart = sockets.size
+            manager.start()
+            awaitCondition { sockets.size > beforeStart }
+            val errWs = sockets[beforeStart]
+            errWs.deliverOpen()
+
+            val errCloseEntered = CountDownLatch(1)
+            val allowErrClose = CountDownLatch(1)
+            errWs.closeHook = { _, reason ->
+                if (reason == null) {
+                    errCloseEntered.countDown()
+                    assertTrue(allowErrClose.await(2, TimeUnit.SECONDS))
+                }
+            }
+
+            // Unterminated varint causes MiniProto.parse to throw inside handleFrame.
+            val malformedFrame = byteArrayOf(0x80.toByte()).toByteString()
+            val errWorker = Thread { errWs.deliverMessage(malformedFrame) }.apply { start() }
+            assertTrue("onMessage onFailure never closed socket", errCloseEntered.await(2, TimeUnit.SECONDS))
+            manager.cancel()
+            states += SignalTransport.LinkState.Idle
+            allowErrClose.countDown()
+            errWorker.join(2_000L)
+            assertFalse(errWorker.isAlive)
+            assertFalse("Stale Failed from onMessage onFailure must be suppressed: $states", states.any { it is SignalTransport.LinkState.Failed })
+        } finally {
+            manager.cancel()
+            scope.cancel()
+        }
+    }
+
     // ---- Test helpers ----
 
     private fun awaitCondition(timeoutMs: Long = 2_000L, condition: () -> Boolean) {
@@ -525,6 +930,8 @@ class SignalProvisioningTest {
     private class FakeWebSocket(private val listener: WebSocketListener) : WebSocket {
         val closed = AtomicBoolean(false)
         val sentFrames = CopyOnWriteArrayList<ByteArray>()
+        @Volatile var sendHook: ((ByteArray) -> Unit)? = null
+        @Volatile var closeHook: ((Int, String?) -> Unit)? = null
 
         private val dummyRequest = Request.Builder().url("https://chat.signal.org/v1/websocket/provisioning/").build()
         private val dummyResponse = Response.Builder()
@@ -551,11 +958,14 @@ class SignalProvisioningTest {
         override fun send(text: String): Boolean = !closed.get()
         override fun send(bytes: ByteString): Boolean {
             if (closed.get()) return false
-            sentFrames += bytes.toByteArray()
+            val raw = bytes.toByteArray()
+            sentFrames += raw
+            sendHook?.invoke(raw)
             return true
         }
         override fun close(code: Int, reason: String?): Boolean {
             closed.set(true)
+            closeHook?.invoke(code, reason)
             return true
         }
         override fun cancel() {

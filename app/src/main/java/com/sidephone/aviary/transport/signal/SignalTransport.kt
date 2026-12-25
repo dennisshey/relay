@@ -125,15 +125,16 @@ class SignalTransport(
             .also { pniStoreCache = it }
     }
 
-    @Synchronized
     fun resetStoresForRestore() {
-        stopReceiving()
-        authRejected = false
         provisioning.cancel()
-        qrServer.stop()
-        _linkState.value = LinkState.Idle
-        aciStoreCache = null
-        pniStoreCache = null
+        synchronized(this) {
+            stopReceiving()
+            authRejected = false
+            qrServer.stop()
+            _linkState.value = LinkState.Idle
+            aciStoreCache = null
+            pniStoreCache = null
+        }
     }
 
     private val noChallenge = MutableStateFlow<String?>(null)
@@ -748,6 +749,7 @@ class SignalTransport(
     }
 
     fun beginLinking() {
+        provisioning.cancel()
         _linkState.value = LinkState.Connecting
         stopReceiving()
         provisioning.start()
@@ -1068,9 +1070,9 @@ internal class ProvisioningSessionManager(
             gen = ++generation
             oldSockets = clearAllLocked()
             consecutiveFailures = 0
+            onState(SignalTransport.LinkState.Connecting)
         }
         closeSockets(oldSockets, 1000, "restart")
-        onState(SignalTransport.LinkState.Connecting)
         openSession(gen)
     }
 
@@ -1114,13 +1116,17 @@ internal class ProvisioningSessionManager(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                synchronized(lock) {
+                val stale = synchronized(lock) {
                     if (session.generation != generation || sessions.none { it.id == session.id }) {
-                        webSocket.close(1000, "stale")
-                        return
+                        true
+                    } else {
+                        session.webSocket = webSocket
+                        startKeepAliveLocked(session, webSocket)
+                        false
                     }
-                    session.webSocket = webSocket
-                    startKeepAliveLocked(session, webSocket)
+                }
+                if (stale) {
+                    webSocket.close(1000, "stale")
                 }
             }
 
@@ -1131,14 +1137,21 @@ internal class ProvisioningSessionManager(
                 if (!active) return
                 runCatching { handleFrame(session, webSocket, bytes.toByteArray()) }
                     .onFailure { e ->
+                        val failedGen: Long
                         val others = synchronized(lock) {
-                            if (session.generation != generation) return@onFailure
-                            generation++
+                            if (session.generation != generation || sessions.none { it.id == session.id }) {
+                                return@onFailure
+                            }
+                            failedGen = ++generation
                             clearAllLocked().filter { it !== webSocket }
                         }
                         closeSockets(others, 1000, "error")
-                        onState(SignalTransport.LinkState.Failed(e.message ?: "provisioning error"))
                         webSocket.close(1000, null)
+                        synchronized(lock) {
+                            if (generation == failedGen) {
+                                onState(SignalTransport.LinkState.Failed(e.message ?: "provisioning error"))
+                            }
+                        }
                     }
             }
 
@@ -1203,8 +1216,20 @@ internal class ProvisioningSessionManager(
                 }
                 ackRequest(ws, requestId)
                 if (shouldDisplay) {
-                    signalInfo("SignalProvision", "provisioning address received")
-                    onState(SignalTransport.LinkState.AwaitingScan(qrUri))
+                    val emitted = synchronized(lock) {
+                        if (session.generation != generation ||
+                            sessions.none { it.id == session.id } ||
+                            session.id != newestSessionId
+                        ) {
+                            false
+                        } else {
+                            onState(SignalTransport.LinkState.AwaitingScan(qrUri))
+                            true
+                        }
+                    }
+                    if (emitted) {
+                        signalInfo("SignalProvision", "provisioning address received")
+                    }
                 }
             }
 
@@ -1212,21 +1237,35 @@ internal class ProvisioningSessionManager(
                 val envelope = MiniProto.parse(body ?: return)
                 val theirKey = MiniProto.bytesField(envelope, 1) ?: return
                 val encrypted = MiniProto.bytesField(envelope, 2) ?: return
+                val claimedGen: Long
                 val others = synchronized(lock) {
                     if (session.generation != generation || sessions.none { it.id == session.id }) {
                         return
                     }
-                    generation++
+                    claimedGen = ++generation
                     clearAllLocked().filter { it !== ws }
                 }
                 closeSockets(others, 1000, "superseded")
                 ackRequest(ws, requestId)
                 ws.close(1000, "done")
-                try {
-                    val plain = session.crypto.decryptEnvelope(theirKey, encrypted)
-                    onProvisionMessage(MiniProto.parse(plain))
+                val decrypted = try {
+                    Result.success(MiniProto.parse(session.crypto.decryptEnvelope(theirKey, encrypted)))
                 } catch (e: Exception) {
-                    onState(SignalTransport.LinkState.Failed(e.message ?: "provisioning error"))
+                    Result.failure(e)
+                }
+                synchronized(lock) {
+                    if (generation != claimedGen) return
+                    val pm = decrypted.getOrNull()
+                    if (pm != null) {
+                        try {
+                            onProvisionMessage(pm)
+                        } catch (e: Exception) {
+                            onState(SignalTransport.LinkState.Failed(e.message ?: "provisioning error"))
+                        }
+                    } else {
+                        val e = decrypted.exceptionOrNull()
+                        onState(SignalTransport.LinkState.Failed(e?.message ?: "provisioning error"))
+                    }
                 }
             }
 
@@ -1237,6 +1276,7 @@ internal class ProvisioningSessionManager(
     private fun handleSessionEnded(session: Session, isFailure: Boolean) {
         val action: ProvisioningCloseAction
         val remainingToClose: List<WebSocket>
+        var failedGen: Long? = null
         val gen = session.generation
         synchronized(lock) {
             if (gen != generation) return
@@ -1271,14 +1311,18 @@ internal class ProvisioningSessionManager(
                     }
                 }
                 is ProvisioningCloseAction.Fail -> {
-                    generation++
+                    failedGen = ++generation
                     remainingToClose = clearAllLocked()
                 }
             }
         }
         if (action is ProvisioningCloseAction.Fail) {
             closeSockets(remainingToClose, 1000, "failed")
-            onState(SignalTransport.LinkState.Failed(action.message))
+            synchronized(lock) {
+                if (generation == failedGen) {
+                    onState(SignalTransport.LinkState.Failed(action.message))
+                }
+            }
         }
     }
 
