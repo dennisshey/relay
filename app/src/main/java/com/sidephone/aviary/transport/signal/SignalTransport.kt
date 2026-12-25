@@ -75,7 +75,7 @@ class SignalTransport(
     private val _linkState = MutableStateFlow<LinkState>(LinkState.Idle)
     val linkState: StateFlow<LinkState> = _linkState
 
-    private val qrServer = SignalQrServerHolder()
+    private val qrServer = SignalQrServerHolder(scope)
     val qrShareUrl: StateFlow<String?> = qrServer.shareUrl
 
     init {

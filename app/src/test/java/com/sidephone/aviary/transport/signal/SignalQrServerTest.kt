@@ -1,6 +1,10 @@
 package com.sidephone.aviary.transport.signal
 
 import com.sidephone.aviary.ui.shouldCancelLinking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -13,6 +17,8 @@ import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Socket
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class SignalQrServerTest {
 
@@ -27,34 +33,38 @@ class SignalQrServerTest {
         val body: String,
     )
 
+    private fun readResponse(sock: Socket): RawHttpResponse {
+        val bytes = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        val input = sock.getInputStream()
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            bytes.write(buf, 0, n)
+        }
+        val full = bytes.toString(Charsets.UTF_8.name())
+        val split = full.indexOf("\r\n\r\n")
+        val head = if (split >= 0) full.substring(0, split) else full
+        val body = if (split >= 0) full.substring(split + 4) else ""
+        val lines = head.split("\r\n")
+        val statusLine = lines.firstOrNull().orEmpty()
+        val headers = lines.drop(1)
+            .mapNotNull { line ->
+                val idx = line.indexOf(':')
+                if (idx <= 0) null
+                else line.substring(0, idx).trim().lowercase() to line.substring(idx + 1).trim()
+            }
+            .toMap()
+        return RawHttpResponse(statusLine, headers, body)
+    }
+
     private fun sendRaw(port: Int, rawRequest: String): RawHttpResponse {
         Socket("127.0.0.1", port).use { sock ->
             sock.soTimeout = 3_000
             val out = sock.getOutputStream()
             out.write(rawRequest.toByteArray(Charsets.ISO_8859_1))
             out.flush()
-            val bytes = ByteArrayOutputStream()
-            val buf = ByteArray(4096)
-            val input = sock.getInputStream()
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                bytes.write(buf, 0, n)
-            }
-            val full = bytes.toString(Charsets.UTF_8.name())
-            val split = full.indexOf("\r\n\r\n")
-            val head = if (split >= 0) full.substring(0, split) else full
-            val body = if (split >= 0) full.substring(split + 4) else ""
-            val lines = head.split("\r\n")
-            val statusLine = lines.firstOrNull().orEmpty()
-            val headers = lines.drop(1)
-                .mapNotNull { line ->
-                    val idx = line.indexOf(':')
-                    if (idx <= 0) null
-                    else line.substring(0, idx).trim().lowercase() to line.substring(idx + 1).trim()
-                }
-                .toMap()
-            return RawHttpResponse(statusLine, headers, body)
+            return readResponse(sock)
         }
     }
 
@@ -102,6 +112,78 @@ class SignalQrServerTest {
     }
 
     @Test
+    fun concurrentGetSucceedsQuicklyWhileIdleSocketIsHeldOpen() {
+        val server = SignalQrServer.start(realisticUri, loopback)
+        try {
+            Socket("127.0.0.1", server.port).use { _ ->
+                // Hold an idle preconnect socket open without sending any bytes.
+                val startNanos = System.nanoTime()
+                val res = sendRaw(server.port, "GET /${server.token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+                assertEquals("HTTP/1.1 200 OK", res.statusLine)
+                assertTrue("GET took ${elapsedMs}ms while idle socket was open", elapsedMs < 1_000L)
+            }
+        } finally {
+            server.stop()
+            assertTrue(server.awaitStopped())
+        }
+    }
+
+    @Test
+    fun slowDripClientIsCutOffByOverallRequestDeadline() {
+        val deadlineMs = 250L
+        val server = SignalQrServer.start(realisticUri, loopback, requestDeadlineMs = deadlineMs)
+        try {
+            val request = "GET /${server.token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+            val startNanos = System.nanoTime()
+            var responseStatus = ""
+            Socket("127.0.0.1", server.port).use { sock ->
+                sock.soTimeout = 2_000
+                val out = sock.getOutputStream()
+                // Drip 1 byte every 60 ms; full request would take >2.5 s, well past the 250 ms deadline.
+                runCatching {
+                    for (b in request) {
+                        out.write(b.toInt())
+                        out.flush()
+                        Thread.sleep(60L)
+                    }
+                }
+                responseStatus = runCatching { readResponse(sock).statusLine }.getOrDefault("")
+            }
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+            assertNotEquals("HTTP/1.1 200 OK", responseStatus)
+            assertTrue("Slow drip client was not cut off promptly (${elapsedMs}ms)", elapsedMs < 1_500L)
+
+            // Normal GET still works immediately afterwards.
+            val ok = sendRaw(server.port, "GET /${server.token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assertEquals("HTTP/1.1 200 OK", ok.statusLine)
+        } finally {
+            server.stop()
+            assertTrue(server.awaitStopped())
+        }
+    }
+
+    @Test
+    fun truncatedRequestWithoutTerminatorIsRejected() {
+        val server = SignalQrServer.start(realisticUri, loopback)
+        try {
+            val res = Socket("127.0.0.1", server.port).use { sock ->
+                sock.soTimeout = 2_000
+                val out = sock.getOutputStream()
+                out.write("GET /${server.token} HTTP/1.1\r\n".toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+                sock.shutdownOutput()
+                readResponse(sock)
+            }
+            assertNotEquals("HTTP/1.1 200 OK", res.statusLine)
+            assertTrue(res.statusLine == "HTTP/1.1 400 Bad Request" || res.statusLine.isEmpty())
+        } finally {
+            server.stop()
+            assertTrue(server.awaitStopped())
+        }
+    }
+
+    @Test
     fun wrongPathReturns404AndNonGetHeadReturns405() {
         val server = SignalQrServer.start(realisticUri, loopback)
         try {
@@ -141,13 +223,20 @@ class SignalQrServerTest {
     }
 
     @Test
-    fun stopClosesSocketAndEndsAcceptThread() {
+    fun stopClosesSocketAndEndsAcceptAndWorkerThreads() {
         val server = SignalQrServer.start(realisticUri, loopback)
         val port = server.port
         assertEquals("HTTP/1.1 200 OK", sendRaw(port, "GET /${server.token} HTTP/1.1\r\n\r\n").statusLine)
 
-        server.stop()
-        assertTrue(server.awaitStopped())
+        // Leave an active worker blocked on an idle client while stopping.
+        val idle = Socket("127.0.0.1", port)
+        try {
+            Thread.sleep(50L)
+            server.stop()
+            assertTrue(server.awaitStopped())
+        } finally {
+            runCatching { idle.close() }
+        }
 
         var connected = false
         try {
@@ -212,7 +301,8 @@ class SignalQrServerTest {
 
     @Test
     fun holderSurvivesConfigChangeUpdatesInPlaceAndStopsOnLeave() {
-        val holder = SignalQrServerHolder(bindAddressProvider = { loopback })
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val holder = SignalQrServerHolder(scope = scope, bindAddressProvider = { loopback })
         try {
             val awaiting1 = SignalTransport.LinkState.AwaitingScan(realisticUri)
             holder.onLinkState(SignalTransport.LinkState.Connecting)
@@ -259,13 +349,52 @@ class SignalQrServerTest {
             assertNull(holder.shareUrl.value)
         } finally {
             holder.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun holderRetriesAndPublishesUrlWhenWifiConnectsAfterAwaitingScan() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val addr = AtomicReference<InetAddress?>(null)
+        val holder = SignalQrServerHolder(
+            scope = scope,
+            retryIntervalMs = 50L,
+            bindAddressProvider = { addr.get() },
+        )
+        try {
+            holder.onLinkState(SignalTransport.LinkState.AwaitingScan(realisticUri))
+            assertNull(holder.shareUrl.value)
+
+            // Simulate Wi-Fi connecting later without a new link state emission.
+            addr.set(loopback)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (holder.shareUrl.value == null && System.nanoTime() < deadline) {
+                Thread.sleep(25L)
+            }
+            val url = holder.shareUrl.value
+            assertNotNull("Expected holder to publish shareUrl after retry", url)
+
+            val port = url!!.substringAfter("127.0.0.1:").substringBefore("/").toInt()
+            val token = url.substringAfterLast("/")
+            val res = sendRaw(port, "GET /$token HTTP/1.1\r\n\r\n")
+            assertEquals("HTTP/1.1 200 OK", res.statusLine)
+        } finally {
+            holder.stop()
+            scope.cancel()
         }
     }
 
     @Test
     fun holderReturnsNullWithoutCrashingWhenNoLanAddress() {
-        val holder = SignalQrServerHolder(bindAddressProvider = { null })
-        holder.onLinkState(SignalTransport.LinkState.AwaitingScan(realisticUri))
-        assertNull(holder.shareUrl.value)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val holder = SignalQrServerHolder(scope = scope, retryIntervalMs = 50L, bindAddressProvider = { null })
+        try {
+            holder.onLinkState(SignalTransport.LinkState.AwaitingScan(realisticUri))
+            assertNull(holder.shareUrl.value)
+        } finally {
+            holder.stop()
+            scope.cancel()
+        }
     }
 }

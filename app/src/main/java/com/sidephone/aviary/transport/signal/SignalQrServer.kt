@@ -5,9 +5,15 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.sidephone.aviary.ui.isValidSignalLinkUri
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.io.BufferedInputStream
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -17,14 +23,24 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val QUIET_ZONE_MODULES = 4
-private const val CLIENT_TIMEOUT_MS = 5_000
+private const val DEFAULT_REQUEST_DEADLINE_MS = 5_000L
+private const val DEFAULT_MAX_WORKERS = 4
+private const val DEFAULT_RETRY_INTERVAL_MS = 2_000L
 private const val MAX_REQUEST_BYTES = 8 * 1024
 private const val TOKEN_BYTES = 12
 private val WIFI_PREFIXES = listOf("wlan", "wifi", "swlan", "ap")
@@ -147,6 +163,8 @@ internal class SignalQrServer private constructor(
     val token: String,
     val host: String,
     initialHtml: ByteArray,
+    private val requestDeadlineMs: Long,
+    maxWorkers: Int,
 ) {
     val port: Int = serverSocket.localPort
     val url: String = "http://$host:$port/$token"
@@ -154,7 +172,19 @@ internal class SignalQrServer private constructor(
     private val expectedPathBytes = "/$token".toByteArray(Charsets.UTF_8)
     private val stopped = AtomicBoolean(false)
     @Volatile private var pageBytes: ByteArray = initialHtml
-    @Volatile private var activeClient: Socket? = null
+    private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
+    private val workerSeq = AtomicInteger(0)
+
+    private val workers = ThreadPoolExecutor(
+        0,
+        maxWorkers,
+        15L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        ThreadFactory { task ->
+            Thread(task, "signal-qr-worker-${workerSeq.incrementAndGet()}").apply { isDaemon = true }
+        },
+    )
 
     private val acceptThread = Thread(::acceptLoop, "signal-qr-server").apply {
         isDaemon = true
@@ -167,13 +197,20 @@ internal class SignalQrServer private constructor(
 
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
-        runCatching { activeClient?.close() }
         runCatching { serverSocket.close() }
+        workers.shutdownNow()
+        for (client in activeClients) {
+            runCatching { client.close() }
+        }
+        activeClients.clear()
     }
 
     internal fun awaitStopped(timeoutMs: Long = 2_000): Boolean {
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         acceptThread.join(timeoutMs)
-        return !acceptThread.isAlive
+        val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(1L)
+        val poolTerminated = workers.awaitTermination(remainingMs, TimeUnit.MILLISECONDS)
+        return !acceptThread.isAlive && poolTerminated
     }
 
     private fun acceptLoop() {
@@ -184,17 +221,26 @@ internal class SignalQrServer private constructor(
                 } catch (_: IOException) {
                     break
                 }
+                val acceptedNanos = System.nanoTime()
+                activeClients.add(client)
                 if (stopped.get()) {
+                    activeClients.remove(client)
                     runCatching { client.close() }
                     break
                 }
-                activeClient = client
                 try {
-                    handleClient(client)
-                } catch (_: IOException) {
-                    // Client timed out or closed early; continue serving until stop().
-                } finally {
-                    activeClient = null
+                    workers.execute {
+                        try {
+                            handleClient(client, acceptedNanos)
+                        } catch (_: IOException) {
+                            // Client timed out or closed early.
+                        } finally {
+                            activeClients.remove(client)
+                            runCatching { client.close() }
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    activeClients.remove(client)
                     runCatching { client.close() }
                 }
             }
@@ -203,14 +249,16 @@ internal class SignalQrServer private constructor(
         }
     }
 
-    private fun handleClient(client: Socket) {
-        client.soTimeout = CLIENT_TIMEOUT_MS
-        val head = readRequestHead(BufferedInputStream(client.getInputStream(), 2048))
+    private fun handleClient(client: Socket, acceptedNanos: Long) {
+        val deadlineNanos = acceptedNanos + TimeUnit.MILLISECONDS.toNanos(requestDeadlineMs)
+        val head = readRequestHead(client, client.getInputStream(), deadlineNanos)
         val out = client.getOutputStream()
         when (head) {
-            ReadResult.Eof -> return
+            ReadResult.Eof,
+            ReadResult.TimedOut -> return
+            ReadResult.Truncated,
             ReadResult.TooLarge -> {
-                writeStatus(out, "400 Bad Request")
+                runCatching { writeStatus(out, "400 Bad Request") }
                 return
             }
             is ReadResult.Head -> {
@@ -241,32 +289,44 @@ internal class SignalQrServer private constructor(
 
     private sealed interface ReadResult {
         data object Eof : ReadResult
+        data object TimedOut : ReadResult
+        data object Truncated : ReadResult
         data object TooLarge : ReadResult
         data class Head(val text: String) : ReadResult
     }
 
-    private fun readRequestHead(input: InputStream): ReadResult {
+    private fun readRequestHead(client: Socket, input: InputStream, deadlineNanos: Long): ReadResult {
         val buf = ByteArrayOutputStream(256)
+        val chunk = ByteArray(1024)
         var b0 = 0
         var b1 = 0
         var b2 = 0
         var b3 = 0
         while (true) {
-            val next = input.read()
-            if (next == -1) {
-                return if (buf.size() == 0) ReadResult.Eof
-                else ReadResult.Head(buf.toString(Charsets.ISO_8859_1.name()))
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            if (remainingMs <= 0L) return ReadResult.TimedOut
+            client.soTimeout = remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+            val n = try {
+                input.read(chunk)
+            } catch (_: SocketTimeoutException) {
+                return ReadResult.TimedOut
             }
-            if (buf.size() >= MAX_REQUEST_BYTES) return ReadResult.TooLarge
-            buf.write(next)
-            b0 = b1
-            b1 = b2
-            b2 = b3
-            b3 = next
-            val crlfcrlf = b0 == '\r'.code && b1 == '\n'.code && b2 == '\r'.code && b3 == '\n'.code
-            val lflf = b2 == '\n'.code && b3 == '\n'.code
-            if (crlfcrlf || lflf) {
-                return ReadResult.Head(buf.toString(Charsets.ISO_8859_1.name()))
+            if (n == -1) {
+                return if (buf.size() == 0) ReadResult.Eof else ReadResult.Truncated
+            }
+            for (i in 0 until n) {
+                if (buf.size() >= MAX_REQUEST_BYTES) return ReadResult.TooLarge
+                val next = chunk[i].toInt() and 0xFF
+                buf.write(next)
+                b0 = b1
+                b1 = b2
+                b2 = b3
+                b3 = next
+                val crlfcrlf = b0 == '\r'.code && b1 == '\n'.code && b2 == '\r'.code && b3 == '\n'.code
+                val lflf = b2 == '\n'.code && b3 == '\n'.code
+                if (crlfcrlf || lflf) {
+                    return ReadResult.Head(buf.toString(Charsets.ISO_8859_1.name()))
+                }
             }
         }
     }
@@ -306,14 +366,19 @@ internal class SignalQrServer private constructor(
     companion object {
         private val rng = SecureRandom()
 
-        fun start(uri: String, bindAddress: InetAddress): SignalQrServer {
+        fun start(
+            uri: String,
+            bindAddress: InetAddress,
+            requestDeadlineMs: Long = DEFAULT_REQUEST_DEADLINE_MS,
+            maxWorkers: Int = DEFAULT_MAX_WORKERS,
+        ): SignalQrServer {
             val html = renderQrPageHtml(uri).toByteArray(Charsets.UTF_8)
             val raw = ByteArray(TOKEN_BYTES)
             rng.nextBytes(raw)
             val token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
             val host = requireNotNull(bindAddress.hostAddress) { "bind address has no host" }
             val socket = ServerSocket(0, 8, bindAddress)
-            return SignalQrServer(socket, token, host, html)
+            return SignalQrServer(socket, token, host, html, requestDeadlineMs, maxWorkers)
         }
     }
 }
@@ -321,9 +386,13 @@ internal class SignalQrServer private constructor(
 /**
  * App-scoped controller tying [SignalQrServer] to [SignalTransport.LinkState].
  * Keeps the server alive across configuration changes while in [SignalTransport.LinkState.AwaitingScan],
- * updates the QR in place if the URI changes, and closes the socket on any other state or [stop].
+ * updates the QR in place if the URI changes, retries periodically if no LAN IP is available yet,
+ * and closes the socket on any other state or [stop].
  */
 internal class SignalQrServerHolder(
+    private val scope: CoroutineScope,
+    private val retryIntervalMs: Long = DEFAULT_RETRY_INTERVAL_MS,
+    private val retryDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val bindAddressProvider: () -> InetAddress? = { discoverLanIpv4()?.let(InetAddress::getByName) },
 ) {
     private val _shareUrl = MutableStateFlow<String?>(null)
@@ -331,6 +400,8 @@ internal class SignalQrServerHolder(
 
     private var server: SignalQrServer? = null
     private var currentUri: String? = null
+    private var pendingUri: String? = null
+    private var retryJob: Job? = null
 
     @Synchronized
     fun onLinkState(state: SignalTransport.LinkState) {
@@ -344,17 +415,9 @@ internal class SignalQrServerHolder(
                 }
                 return
             }
-            val bindAddr = runCatching { bindAddressProvider() }.getOrNull() ?: run {
-                _shareUrl.value = null
-                return
-            }
-            val started = runCatching { SignalQrServer.start(state.uri, bindAddr) }.getOrNull()
-            if (started != null) {
-                server = started
-                currentUri = state.uri
-                _shareUrl.value = started.url
-            } else {
-                _shareUrl.value = null
+            pendingUri = state.uri
+            if (!tryStartLocked(state.uri)) {
+                ensureRetryLocked()
             }
         } else {
             stop()
@@ -362,7 +425,40 @@ internal class SignalQrServerHolder(
     }
 
     @Synchronized
+    private fun tryStartLocked(uri: String): Boolean {
+        if (server != null) return true
+        val bindAddr = runCatching { bindAddressProvider() }.getOrNull() ?: return false
+        val started = runCatching { SignalQrServer.start(uri, bindAddr) }.getOrNull() ?: return false
+        server = started
+        currentUri = uri
+        pendingUri = null
+        retryJob?.cancel()
+        retryJob = null
+        _shareUrl.value = started.url
+        return true
+    }
+
+    @Synchronized
+    private fun retryOnce(): Boolean {
+        val uri = pendingUri ?: return true
+        return tryStartLocked(uri)
+    }
+
+    private fun ensureRetryLocked() {
+        if (retryJob?.isActive == true) return
+        retryJob = scope.launch(retryDispatcher) {
+            while (isActive) {
+                delay(retryIntervalMs)
+                if (retryOnce()) break
+            }
+        }
+    }
+
+    @Synchronized
     fun stop() {
+        retryJob?.cancel()
+        retryJob = null
+        pendingUri = null
         server?.stop()
         server = null
         currentUri = null
