@@ -19,9 +19,11 @@ import org.signal.libsignal.zkgroup.profiles.ClientZkProfileOperations
 import org.signal.libsignal.zkgroup.profiles.ExpiringProfileKeyCredentialResponse
 import org.signal.libsignal.zkgroup.profiles.ProfileKey
 import org.signal.libsignal.zkgroup.profiles.ProfileKeyCredentialPresentation
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Resolves and creates Signal GroupV2 groups on-device. Uses zkgroup auth credentials and
@@ -228,7 +230,9 @@ class SignalGroups(
         return MiniProto.bytesField(MiniProto.parse(cipher.decryptBlob(encrypted)), 2)
     }
 
-    private fun fetchAuthCredential(authToken: String, today: Long): ByteArray? {
+    internal fun fetchAuthCredential(authToken: String, today: Long): ByteArray? {
+        val cacheKey = AuthCredentialCacheKey(chatUrl, sha256Hex(authToken), today)
+        authCredentialCache[cacheKey]?.let { return it.copyOf() }
         val end = today + 7 * 86_400L
         val request = Request.Builder()
             .url("$chatUrl/v1/certificate/auth/group?redemptionStartSeconds=$today&redemptionEndSeconds=$end")
@@ -243,7 +247,9 @@ class SignalGroups(
         for (i in 0 until credentials.length()) {
             val c = credentials.getJSONObject(i)
             if (c.getLong("redemptionTime") == today) {
-                return Base64.getDecoder().decode(c.getString("credential"))
+                val decoded = Base64.getDecoder().decode(c.getString("credential"))
+                cacheAuthCredential(cacheKey, decoded)
+                return decoded.copyOf()
             }
         }
         return null
@@ -260,12 +266,35 @@ class SignalGroups(
         }
     }
 
+    private data class AuthCredentialCacheKey(
+        val chatUrl: String,
+        val authTokenHash: String,
+        val daySeconds: Long,
+    )
+
     companion object {
         private val PROTOBUF = "application/x-protobuf".toMediaType()
         private const val ROLE_DEFAULT = 1L
         private const val ROLE_ADMINISTRATOR = 2L
         private const val ACCESS_MEMBER = 2L
         private const val ACCESS_UNSATISFIABLE = 4L
+        private const val MAX_CACHED_AUTH_CREDENTIALS = 16
+        private val authCredentialCache = ConcurrentHashMap<AuthCredentialCacheKey, ByteArray>()
+
+        private fun sha256Hex(value: String): String =
+            hex(MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)))
+
+        private fun cacheAuthCredential(key: AuthCredentialCacheKey, bytes: ByteArray) {
+            if (authCredentialCache.size >= MAX_CACHED_AUTH_CREDENTIALS) {
+                authCredentialCache.keys.removeIf { it.daySeconds < key.daySeconds || it.authTokenHash != key.authTokenHash }
+                if (authCredentialCache.size >= MAX_CACHED_AUTH_CREDENTIALS) authCredentialCache.clear()
+            }
+            authCredentialCache[key] = bytes.copyOf()
+        }
+
+        internal fun clearAuthCredentialCache() {
+            authCredentialCache.clear()
+        }
 
         internal fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 

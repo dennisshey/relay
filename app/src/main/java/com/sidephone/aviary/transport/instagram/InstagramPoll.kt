@@ -11,11 +11,25 @@ object InstagramPoll {
     const val INITIAL_BACKOFF_MS = 30_000L
     const val MAX_BACKOFF_MS = 15 * 60_000L
 
+    private val TERMINAL_AUTH_MARKERS = setOf(
+        "login_required",
+        "challenge_required",
+        "checkpoint_required",
+        "consent_required",
+    )
+
+    sealed class InboxDecision {
+        data object Continue : InboxDecision()
+        data object Backoff : InboxDecision()
+        data class StopAuth(val reason: String) : InboxDecision()
+    }
+
     data class Outcome(
         val inboxGets: Int,
         val threadIds: List<String>,
         val delayMs: Long?,
         val nextFailureCount: Int,
+        val terminalAuthReason: String? = null,
     )
 
     /** Inbox listing calls a poll makes. [InstagramApi] is the production implementation. */
@@ -49,7 +63,9 @@ object InstagramPoll {
                 threads.optJSONObject(i)?.optString("thread_id")?.takeIf { it.isNotBlank() }
             }
             val outcome = afterInbox(primary.httpStatus, primary.body, ids, consecutiveFailures, randomUnit)
-            if (primary.httpStatus !in 200..299) return PollFetch(outcome, primary)
+            if (primary.httpStatus !in 200..299 || outcome.terminalAuthReason != null) {
+                return PollFetch(outcome, primary)
+            }
             val general = source.fetchInbox(1)
             val pending = source.fetchPendingInbox()
             return PollFetch(outcome, primary, general, pending)
@@ -97,6 +113,32 @@ object InstagramPoll {
         return "keys=${keys.joinToString(",")} content.keys=${contentKeys.joinToString(",")} ${notes.joinToString(" ")}".trim()
     }
 
+    fun classifyInboxResponse(httpStatus: Int, body: String): InboxDecision {
+        if (httpStatus == 429) return InboxDecision.Backoff
+        if (httpStatus == 401) return InboxDecision.StopAuth("http_401")
+        val marker = terminalAuthMarker(body)
+        if (marker != null) return InboxDecision.StopAuth(marker)
+        if (httpStatus == 403 && body.contains("login_required", ignoreCase = true)) {
+            return InboxDecision.StopAuth("login_required")
+        }
+        if (httpStatus !in 200..299) return InboxDecision.Backoff
+        return InboxDecision.Continue
+    }
+
+    private fun terminalAuthMarker(body: String): String? {
+        val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        fun checkObject(obj: JSONObject?): String? {
+            if (obj == null) return null
+            for (key in arrayOf("message", "status")) {
+                val raw = obj.opt(key) as? String ?: continue
+                val normalized = raw.trim().lowercase()
+                if (normalized in TERMINAL_AUTH_MARKERS) return normalized
+            }
+            return null
+        }
+        return checkObject(json) ?: checkObject(json.optJSONObject("content"))
+    }
+
     fun afterInbox(
         httpStatus: Int,
         body: String,
@@ -104,21 +146,28 @@ object InstagramPoll {
         consecutiveFailures: Int,
         randomUnit: Double,
     ): Outcome {
-        // 4415001 is this same 4xx: the body has no prompt URL. Back off; do not fetch threads.
-        if (httpStatus == 429 || httpStatus in 400..499 || httpStatus !in 200..299) {
-            return Outcome(
+        return when (val decision = classifyInboxResponse(httpStatus, body)) {
+            is InboxDecision.StopAuth -> Outcome(
+                inboxGets = 1,
+                threadIds = emptyList(),
+                delayMs = null,
+                nextFailureCount = consecutiveFailures + 1,
+                terminalAuthReason = decision.reason,
+            )
+            // 4415001 is this same 4xx: the body has no prompt URL. Back off; do not fetch threads.
+            InboxDecision.Backoff -> Outcome(
                 inboxGets = 1,
                 threadIds = emptyList(),
                 delayMs = backoffMs(consecutiveFailures, randomUnit),
                 nextFailureCount = consecutiveFailures + 1,
             )
+            InboxDecision.Continue -> Outcome(
+                inboxGets = 3,
+                threadIds = threadIdsForCycle(httpStatus, threadIdsInListing),
+                delayMs = null,
+                nextFailureCount = 0,
+            )
         }
-        return Outcome(
-            inboxGets = 3,
-            threadIds = threadIdsForCycle(httpStatus, threadIdsInListing),
-            delayMs = null,
-            nextFailureCount = 0,
-        )
     }
 
     /** Exponential backoff. [randomUnit] 1.0 is the full delay; 0.0 is half. Capped at 15 minutes. */

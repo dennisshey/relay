@@ -21,7 +21,7 @@ class WatchdogWorker(context: Context, params: WorkerParameters) : CoroutineWork
         ReceiveService.start(applicationContext)
         // Opportunistic housekeeping while we're awake: keep the media cache under budget.
         runCatching { (applicationContext as com.sidephone.aviary.RelayApp).let { app ->
-            app.mediaStore.enforceBudget(protectedPaths = app.repository.pendingAttachmentPaths())
+            app.mediaStore.enforceBudget { app.repository.pendingAttachmentPaths() }
         } }
         return Result.success()
     }

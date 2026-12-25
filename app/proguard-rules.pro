@@ -56,3 +56,9 @@
 -dontwarn com.google.crypto.tink.**
 
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations
+
+# Strip verbose and debug logs in release builds; keep i/w/e.
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}

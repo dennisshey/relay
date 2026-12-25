@@ -6,6 +6,7 @@ import com.sidephone.aviary.data.MessageEntity
 import com.sidephone.aviary.data.MessageStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -158,5 +159,69 @@ class SignalGroupAndDeleteTest {
         assertEquals(false, com.sidephone.aviary.ui.canStartGroup(0, com.sidephone.aviary.ui.INSTAGRAM_GROUP_MIN_MEMBERS))
         assertEquals(false, com.sidephone.aviary.ui.canStartGroup(1, com.sidephone.aviary.ui.INSTAGRAM_GROUP_MIN_MEMBERS))
         assertEquals(true, com.sidephone.aviary.ui.canStartGroup(2, com.sidephone.aviary.ui.INSTAGRAM_GROUP_MIN_MEMBERS))
+    }
+
+    @Test
+    fun groupAuthCredentialCachesByDayAndAuthTokenAndSkipsFailures() {
+        SignalGroups.clearAuthCredentialCache()
+        var calls = 0
+        var failNext = false
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                calls++
+                val req = chain.request()
+                val day = req.url.queryParameter("redemptionStartSeconds")!!.toLong()
+                val auth = req.header("Authorization").orEmpty()
+                if (failNext) {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(500)
+                        .message("error")
+                        .body("".toResponseBody(null))
+                        .build()
+                } else {
+                    val credBytes = "cred:$auth:$day".toByteArray()
+                    val b64 = Base64.getEncoder().encodeToString(credBytes)
+                    val json = """{"credentials":[{"redemptionTime":$day,"credential":"$b64"}]}"""
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(json.toResponseBody(null))
+                        .build()
+                }
+            }
+            .build()
+
+        val day1 = 1_700_006_400L
+        val day2 = day1 + 86_400L
+        try {
+            // Failure is not cached.
+            failNext = true
+            assertNull(SignalGroups(client).fetchAuthCredential("acct-a", day1))
+            assertEquals(1, calls)
+
+            // Success is cached across separate SignalGroups instances for same token + day.
+            failNext = false
+            val c1 = SignalGroups(client).fetchAuthCredential("acct-a", day1)
+            val c2 = SignalGroups(client).fetchAuthCredential("acct-a", day1)
+            assertNotNull(c1)
+            assertArrayEquals(c1, c2)
+            assertEquals(2, calls)
+
+            // Relink (different auth token) must not reuse old account's credential.
+            val otherAcct = SignalGroups(client).fetchAuthCredential("acct-b", day1)
+            assertNotNull(otherAcct)
+            assertEquals(3, calls)
+
+            // Next UTC day fetches fresh credential.
+            val nextDay = SignalGroups(client).fetchAuthCredential("acct-a", day2)
+            assertNotNull(nextDay)
+            assertEquals(4, calls)
+        } finally {
+            SignalGroups.clearAuthCredentialCache()
+        }
     }
 }

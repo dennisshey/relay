@@ -560,7 +560,7 @@ class InstagramApi(
                 Log.w(TAG, "inbox[$label]: HTTP ${resp.code} ${InstagramPoll.responseShape(text)}")
             } else {
                 val n = json.optJSONObject("inbox")?.optJSONArray("threads")?.length() ?: 0
-                Log.i(TAG, "inbox[$label]: $n threads")
+                Log.d(TAG, "inbox[$label]: $n threads")
             }
             return InboxPage(resp.code, text, json)
         }

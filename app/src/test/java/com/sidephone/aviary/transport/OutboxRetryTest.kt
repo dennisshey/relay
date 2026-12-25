@@ -182,6 +182,56 @@ class OutboxRetryTest {
         assertEquals(emptyList<Long>(), harness.transport.sent)
         assertEquals(MessageStatus.PENDING, harness.store.messages.single().status)
     }
+
+    @Test fun waitDecisionArmsTimerOnlyWhenAnEligibleFailureExists() {
+        val now = 10_000_000L
+        val periodicMs = 60_000L
+
+        // Empty outbox -> park.
+        val empty = harness()
+        assertEquals(OutboxWaitDecision.ParkUntilSignal, runBlocking { empty.sweeper.nextWaitDecision(now, periodicMs) })
+
+        // Only stale / unstamped failures -> park.
+        val staleOnly = harness(
+            failed(id = 60, firstAttemptAt = null, timestamp = 1),
+            failed(id = 61, firstAttemptAt = 0L, timestamp = 2),
+            failed(id = 62, firstAttemptAt = now - OutboxPolicy.AUTO_RETRY_WINDOW_MS - 1, timestamp = 3),
+        )
+        assertEquals(OutboxWaitDecision.ParkUntilSignal, runBlocking { staleOnly.sweeper.nextWaitDecision(now, periodicMs) })
+
+        // Fresh eligible failure -> retry after 60s until attempts exhausted or window expires.
+        val active = harness(failed(id = 63, firstAttemptAt = now - 1_000, timestamp = 4))
+        assertEquals(
+            OutboxWaitDecision.RetryAfter(periodicMs),
+            runBlocking { active.sweeper.nextWaitDecision(now, periodicMs) },
+        )
+        // Past window -> park.
+        assertEquals(
+            OutboxWaitDecision.ParkUntilSignal,
+            runBlocking { active.sweeper.nextWaitDecision(now + OutboxPolicy.AUTO_RETRY_WINDOW_MS + 1, periodicMs) },
+        )
+        // Exhausting MAX_AUTO_ATTEMPTS -> park.
+        runBlocking {
+            repeat(OutboxPolicy.MAX_AUTO_ATTEMPTS) { active.sweeper.flush(now) }
+        }
+        assertEquals(
+            OutboxWaitDecision.ParkUntilSignal,
+            runBlocking { active.sweeper.nextWaitDecision(now, periodicMs) },
+        )
+
+        // Paused transport (e.g. awaiting verification) -> park until resumeAfterVerification.
+        val paused = harness(failed(id = 64, firstAttemptAt = now - 1_000, timestamp = 5))
+        paused.transport.paused = true
+        assertEquals(
+            OutboxWaitDecision.ParkUntilSignal,
+            runBlocking { paused.sweeper.nextWaitDecision(now, periodicMs) },
+        )
+        paused.transport.paused = false
+        assertEquals(
+            OutboxWaitDecision.RetryAfter(periodicMs),
+            runBlocking { paused.sweeper.nextWaitDecision(now, periodicMs) },
+        )
+    }
 }
 
 private class Harness(vararg initial: MessageEntity) {
@@ -265,9 +315,11 @@ private class FakeOutboxStore(val messages: MutableList<MessageEntity>) : Outbox
 private class FakeTransport(private val store: FakeOutboxStore) : MessageTransport {
     val sent = mutableListOf<Long>()
     var fail = true
+    var paused = false
     override val id = "signal"
     override val protocol = Protocol.SIGNAL
     override val status = MutableStateFlow<TransportStatus>(TransportStatus.Ready)
+    override val sendingPaused: Boolean get() = paused
     val sms = sibling("sms")
     val imessage = sibling("imessage")
     val instagram = sibling("instagram")

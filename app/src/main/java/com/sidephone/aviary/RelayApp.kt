@@ -45,6 +45,7 @@ class RelayApp : Application(), coil.ImageLoaderFactory {
                 com.sidephone.aviary.data.MIGRATION_10_11,
                 com.sidephone.aviary.data.MIGRATION_11_12,
                 com.sidephone.aviary.data.MIGRATION_12_13,
+                com.sidephone.aviary.data.MIGRATION_13_14,
             )
             .build()
     }
@@ -109,7 +110,7 @@ class RelayApp : Application(), coil.ImageLoaderFactory {
         // Auto-retry messages that failed to send, when the network returns.
         outbox.start()
         // Keep the attachment cache under budget (evict oldest media).
-        appScope.launch { runCatching { mediaStore.enforceBudget(protectedPaths = repository.pendingAttachmentPaths()) } }
+        appScope.launch { runCatching { mediaStore.enforceBudget { repository.pendingAttachmentPaths() } } }
         // Keep the process alive in the background so notifications stay reliable.
         com.sidephone.aviary.transport.ReceiveService.start(this)
         // Watchdog: restart the receive service if the OEM battery manager kills it.

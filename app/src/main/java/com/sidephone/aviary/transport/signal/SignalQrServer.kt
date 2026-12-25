@@ -42,6 +42,7 @@ private const val DEFAULT_REQUEST_DEADLINE_MS = 5_000L
 private const val DEFAULT_MAX_WORKERS = 16
 private const val STOP_JOIN_TIMEOUT_MS = 2_000L
 private const val DEFAULT_RETRY_INTERVAL_MS = 2_000L
+private const val DEFAULT_MAX_RETRY_INTERVAL_MS = 15_000L
 private const val MAX_REQUEST_BYTES = 8 * 1024
 private const val TOKEN_BYTES = 12
 private val WIFI_PREFIXES = listOf("wlan", "wifi", "swlan", "ap")
@@ -459,8 +460,10 @@ internal class SignalQrServerHolder(
     private fun ensureRetryLocked() {
         if (retryJob?.isActive == true) return
         retryJob = scope.launch(retryDispatcher) {
+            var attempt = 0
             while (isActive) {
-                delay(retryIntervalMs)
+                delay(qrRetryDelayMs(attempt, retryIntervalMs))
+                attempt++
                 if (retryOnce()) break
             }
         }
@@ -476,4 +479,16 @@ internal class SignalQrServerHolder(
         currentUri = null
         _shareUrl.value = null
     }
+}
+
+internal fun qrRetryDelayMs(
+    attempt: Int,
+    initialMs: Long = DEFAULT_RETRY_INTERVAL_MS,
+    maxMs: Long = minOf(DEFAULT_MAX_RETRY_INTERVAL_MS, initialMs.coerceAtLeast(1L) * 8L).coerceAtLeast(initialMs),
+): Long {
+    var delay = initialMs.coerceAtLeast(1L)
+    repeat(attempt.coerceIn(0, 10)) {
+        delay = (delay * 2L).coerceAtMost(maxMs)
+    }
+    return delay
 }

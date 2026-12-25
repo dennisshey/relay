@@ -268,6 +268,12 @@ internal class InMemoryStore {
             messages.values.filter { it.outgoing && it.status == status }
                 .sortedWith(compareBy<MessageEntity> { it.timestamp }.thenBy { it.id })
 
+        override fun observeOutgoingIdsWithStatus(status: MessageStatus): Flow<List<Long>> = flowOf(
+            messages.values.filter { it.outgoing && it.status == status }
+                .map { it.id }
+                .sorted()
+        )
+
         override suspend fun byId(id: Long): MessageEntity? = messages[id]
 
         override suspend fun conversationIdsMatching(q: String): List<Long> = emptyList()

@@ -1,6 +1,10 @@
 package com.sidephone.aviary.transport.signal
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
@@ -70,11 +74,21 @@ class SignalReceiver(
     private var reconnectJob: Job? = null
     private val keepAliveIds = AtomicLong(0)
     private val inboundSequence = AtomicLong(0)
+    private val lastInboundAtMs = AtomicLong(0L)
+    private var reconnectFailures = 0
+    private var awaitingReconnect = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val availableNetworks = HashSet<Network>()
     @Volatile private var stopped = false
     @Volatile private var diagnosticsRun = false
 
     fun start() {
-        stopped = false
+        synchronized(this) {
+            stopped = false
+            reconnectFailures = 0
+            awaitingReconnect = false
+            registerNetworkCallbackLocked()
+        }
         // Replace discarded PNI private keys before the socket can ack an envelope we cannot open.
         scope.launch(Dispatchers.IO) {
             runCatching { repairPniPreKeys() }
@@ -110,8 +124,14 @@ class SignalReceiver(
 
     @Synchronized
     private fun connect() {
-        if (stopped) return
+        if (stopped || socket != null) return
         if (account.password == null) return
+        if (!isOnlineLocked()) {
+            scheduleReconnect()
+            return
+        }
+        awaitingReconnect = false
+        reconnectJob?.cancel(); reconnectJob = null
         // Signal's message-delivery socket authenticates via the Authorization
         // header (Basic <aci.deviceId:password>), not query params. Query params
         // pass keepalive auth but do NOT engage message delivery.
@@ -133,7 +153,10 @@ class SignalReceiver(
                         webSocket.cancel()
                         return
                     }
+                    reconnectFailures = 0
+                    awaitingReconnect = false
                     inboundSequence.incrementAndGet()
+                    lastInboundAtMs.set(nowMs())
                     Log.i(TAG, "receive websocket open"); onConnected(true)
                     startKeepAlive(webSocket)
                     if (!diagnosticsRun) {
@@ -148,6 +171,7 @@ class SignalReceiver(
                     // Any inbound frame proves the full round trip is alive. This includes the
                     // RESPONSE to /v1/keepalive, message envelopes, and empty-queue markers.
                     inboundSequence.incrementAndGet()
+                    lastInboundAtMs.set(nowMs())
                     scope.launch(Dispatchers.IO) { handleFrame(webSocket, bytes.toByteArray()) }
                 }
 
@@ -173,14 +197,20 @@ class SignalReceiver(
 
     /** Stop retrying permanently when Signal rejects credentials (401/403 — device unlinked). */
     private fun handleAuthRejected(ws: WebSocket, httpCode: Int) {
+        var cbToUnregister: ConnectivityManager.NetworkCallback? = null
         val shouldNotify = synchronized(this) {
             if (socket !== ws || stopped) return
             stopped = true
+            awaitingReconnect = false
             socket = null
             reconnectJob?.cancel(); reconnectJob = null
             keepAliveJob?.cancel(); keepAliveJob = null
+            cbToUnregister = networkCallback
+            networkCallback = null
+            availableNetworks.clear()
             true
         }
+        unregisterNetworkCallback(cbToUnregister)
         if (shouldNotify) {
             Log.w(TAG, "receive websocket rejected http=$httpCode; stopping")
             onAuthRejected()
@@ -212,24 +242,120 @@ class SignalReceiver(
         scheduleReconnect()
     }
 
-    /** Reconnect with a short fixed backoff (Signal drops idle/roamed sockets). */
+    /**
+     * Reconnect with network-aware capped exponential backoff. While offline, pause reconnects
+     * until [ConnectivityManager.NetworkCallback.onAvailable] fires.
+     */
     @Synchronized
     private fun scheduleReconnect() {
-        keepAliveJob?.cancel()
-        if (stopped || reconnectJob?.isActive == true) return
-        reconnectJob = scope.launch {
-            delay(3_000)
-            if (!stopped) { Log.i(TAG, "reconnecting receive websocket"); connect() }
+        keepAliveJob?.cancel(); keepAliveJob = null
+        if (stopped || socket != null || reconnectJob?.isActive == true) return
+        awaitingReconnect = true
+        when (val action = SignalReconnectPolicy.onDisconnected(isOnlineLocked(), reconnectFailures)) {
+            SignalReconnectAction.WaitForNetwork -> {
+                Log.i(TAG, "offline; waiting for network before reconnecting")
+            }
+            is SignalReconnectAction.DelayMs -> {
+                reconnectFailures++
+                reconnectJob = scope.launch {
+                    delay(action.ms)
+                    if (!stopped) { Log.i(TAG, "reconnecting receive websocket"); connect() }
+                }
+            }
+        }
+    }
+
+    private fun isOnlineLocked(): Boolean = networkCallback == null || availableNetworks.isNotEmpty()
+
+    private fun registerNetworkCallbackLocked() {
+        if (networkCallback != null) return
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+        availableNetworks.clear()
+        cm.activeNetwork?.let { active ->
+            if (cm.getNetworkCapabilities(active)
+                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            ) {
+                availableNetworks.add(active)
+            }
+        }
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val shouldReconnect = synchronized(this@SignalReceiver) {
+                    if (stopped || networkCallback !== this) return
+                    availableNetworks.add(network)
+                    if (awaitingReconnect && socket == null) {
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        awaitingReconnect = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldReconnect) {
+                    scope.launch(Dispatchers.IO) {
+                        if (!stopped) {
+                            Log.i(TAG, "network available; reconnecting receive websocket")
+                            connect()
+                        }
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                synchronized(this@SignalReceiver) {
+                    if (stopped || networkCallback !== this) return
+                    availableNetworks.remove(network)
+                    if (availableNetworks.isEmpty()) {
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                    }
+                }
+            }
+
+            override fun onUnavailable() {
+                synchronized(this@SignalReceiver) {
+                    if (stopped || networkCallback !== this) return
+                    availableNetworks.clear()
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                cb,
+            )
+            networkCallback = cb
+        }.onFailure {
+            availableNetworks.clear()
+            Log.w(TAG, "network callback registration failed", it)
+        }
+    }
+
+    private fun unregisterNetworkCallback(cb: ConnectivityManager.NetworkCallback?) {
+        if (cb == null) return
+        runCatching {
+            context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         }
     }
 
     fun stop() {
+        var cbToUnregister: ConnectivityManager.NetworkCallback? = null
         val old = synchronized(this) {
             stopped = true
+            awaitingReconnect = false
             reconnectJob?.cancel(); reconnectJob = null
             keepAliveJob?.cancel(); keepAliveJob = null
+            cbToUnregister = networkCallback
+            networkCallback = null
+            availableNetworks.clear()
             socket.also { socket = null }
         }
+        unregisterNetworkCallback(cbToUnregister)
         old?.close(1000, "stop")
     }
 
@@ -261,10 +387,22 @@ class SignalReceiver(
      * indefinitely while Signal queues messages. Require an inbound frame after every probe and
      * replace the socket if the round trip misses its deadline.
      */
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
     private fun startKeepAlive(ws: WebSocket) {
         keepAliveJob?.cancel()
         keepAliveJob = scope.launch {
             while (isActive) {
+                if (socket !== ws || stopped) return@launch
+                val remainingMs = keepAliveWaitMs(
+                    nowMs = nowMs(),
+                    lastInboundAtMs = lastInboundAtMs.get(),
+                    intervalMs = KEEPALIVE_INTERVAL_MS,
+                )
+                if (remainingMs > 0L) {
+                    delay(remainingMs)
+                    continue
+                }
                 if (socket !== ws || stopped) return@launch
                 val inboundBefore = inboundSequence.get()
                 val requestId = keepAliveIds.incrementAndGet()
@@ -278,7 +416,6 @@ class SignalReceiver(
                     retireStaleSocket(ws, "no keepalive response in ${KEEPALIVE_TIMEOUT_MS}ms")
                     return@launch
                 }
-                delay(KEEPALIVE_INTERVAL_MS - KEEPALIVE_TIMEOUT_MS)
             }
         }
     }
@@ -1015,6 +1152,34 @@ class SignalReceiver(
 
 /** True when Signal rejected the receive websocket handshake as unauthorized/unlinked. */
 internal fun isSignalAuthRejected(httpCode: Int?): Boolean = httpCode == 401 || httpCode == 403
+
+internal sealed class SignalReconnectAction {
+    data object WaitForNetwork : SignalReconnectAction()
+    data class DelayMs(val ms: Long) : SignalReconnectAction()
+}
+
+internal object SignalReconnectPolicy {
+    const val INITIAL_DELAY_MS = 3_000L
+    const val MAX_DELAY_MS = 30_000L
+
+    fun nextDelayMs(consecutiveFailures: Int): Long {
+        var delay = INITIAL_DELAY_MS
+        repeat(consecutiveFailures.coerceIn(0, 10)) {
+            delay = (delay * 2L).coerceAtMost(MAX_DELAY_MS)
+        }
+        return delay
+    }
+
+    fun onDisconnected(isOnline: Boolean, consecutiveFailures: Int): SignalReconnectAction =
+        if (!isOnline) SignalReconnectAction.WaitForNetwork
+        else SignalReconnectAction.DelayMs(nextDelayMs(consecutiveFailures))
+}
+
+/** Remaining ms to wait before sending the next keepalive probe, given the last inbound frame time. */
+internal fun keepAliveWaitMs(nowMs: Long, lastInboundAtMs: Long, intervalMs: Long): Long {
+    val elapsed = (nowMs - lastInboundAtMs).coerceAtLeast(0L)
+    return (intervalMs - elapsed).coerceAtLeast(0L)
+}
 
 /** Unique externalId per attachment in a multi-attachment Signal DataMessage. */
 internal fun signalAttachmentExternalId(baseExternalId: String, index: Int): String =

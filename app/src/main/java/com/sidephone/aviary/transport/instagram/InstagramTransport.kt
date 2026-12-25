@@ -65,13 +65,20 @@ class InstagramTransport(
     private var pollJob: Job? = null
     private val pollGate = InstagramPoll.PollGate()
     private var failureStreak = 0
+    @Volatile private var authStopped = false
 
     override suspend fun start() {
         if (account.isLoggedIn) {
+            if (authStopped) {
+                _setup.value = SetupState.LoggedOut
+                _status.value = TransportStatus.NeedsSetup(MSG_RELOGIN)
+                return
+            }
             _setup.value = SetupState.Ready
             _status.value = TransportStatus.Ready
             startPolling()
         } else {
+            authStopped = false
             _setup.value = SetupState.LoggedOut
             _status.value = TransportStatus.NeedsSetup("Log in to Instagram")
         }
@@ -125,6 +132,7 @@ class InstagramTransport(
     }
 
     private fun onLoggedIn() {
+        authStopped = false
         failureStreak = 0
         _setup.value = SetupState.Ready
         _status.value = TransportStatus.Ready
@@ -134,12 +142,14 @@ class InstagramTransport(
     fun isLoggedIn(): Boolean = account.isLoggedIn
 
     fun stopForRestore() {
+        authStopped = false
         pollJob?.cancel()
         pollJob = null
         failureStreak = 0
     }
 
     fun logout() {
+        authStopped = false
         pollJob?.cancel()
         pollJob = null
         failureStreak = 0
@@ -158,7 +168,7 @@ class InstagramTransport(
     // ---- receiving (inbox polling) ----------------------------------------
 
     private fun startPolling() {
-        if (pollJob?.isActive == true) return
+        if (authStopped || pollJob?.isActive == true) return
         val app = context.applicationContext as? com.sidephone.aviary.RelayApp
         pollJob = scope.launch(Dispatchers.IO) {
             // One-time cleanup of the pre-reconciliation duplicates (optimistic rows that had no
@@ -168,6 +178,8 @@ class InstagramTransport(
             while (isActive) {
                 val fetched = try {
                     pollOnce()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (t: Throwable) {
                     Log.w(TAG, "inbox sync", t)
                     InstagramPoll.afterInbox(0, "", emptyList(), failureStreak, Math.random())
@@ -178,6 +190,14 @@ class InstagramTransport(
                     continue
                 }
                 failureStreak = fetched.nextFailureCount
+                if (fetched.terminalAuthReason != null) {
+                    Log.w(TAG, "instagram auth rejected (${fetched.terminalAuthReason}); stopping poll")
+                    authStopped = true
+                    pollJob = null
+                    _setup.value = SetupState.LoggedOut
+                    _status.value = TransportStatus.NeedsSetup(MSG_RELOGIN)
+                    break
+                }
                 val wait = fetched.delayMs ?: if (app?.isForeground == true) 12_000L else 30_000L
                 delay(wait)
             }
@@ -198,7 +218,7 @@ class InstagramTransport(
     private suspend fun pollOnce(): InstagramPoll.Outcome? {
         val fetched = InstagramPoll.pollOnce(api, pollGate, failureStreak, Math.random()) ?: return null
         val primaryThreads = fetched.primary.json?.optJSONObject("inbox")?.optJSONArray("threads")
-        if (fetched.primary.httpStatus in 200..299) {
+        if (fetched.primary.httpStatus in 200..299 && fetched.outcome.terminalAuthReason == null) {
             syncListedThreads(primaryThreads, fetched.outcome.threadIds, InboxCategory.PRIMARY)
             val general = fetched.general
             if (general != null && general.httpStatus in 200..299) {
@@ -304,7 +324,7 @@ class InstagramTransport(
             val items = thread.optJSONArray("items") ?: return
             // Items come newest-first; insert oldest-first so ordering is chronological.
             for (k in items.length() - 1 downTo 0) {
-                recordItem(convo, items.getJSONObject(k), me, isGroup)
+                convo = recordItem(convo, items.getJSONObject(k), me, isGroup)
             }
             // The newest INCOMING item actually in this thread. The read-sync below has to be
             // judged against this, not against last_permanent_item: an ephemeral or visual
@@ -329,7 +349,7 @@ class InstagramTransport(
                 lastSeenAt?.optJSONObject(it)?.optString("timestamp")?.toLongOrNull()
             } ?: 0L
             if (lastItemTs > 0 && mySeenTs >= lastItemTs) {
-                repo.markRead(convo.id)
+                if (convo.unreadCount > 0) repo.markRead(convo.id)
                 com.sidephone.aviary.data.Notifier.cancel(context, convo.id)
             }
             // Seen receipts: the OTHER participant's last_seen_at marks our outgoing messages
@@ -346,8 +366,8 @@ class InstagramTransport(
 
     private suspend fun recordItem(
         convo: ConversationEntity, item: JSONObject, me: String?, isGroup: Boolean,
-    ) {
-        val itemId = item.optString("item_id").ifBlank { return }
+    ): ConversationEntity {
+        val itemId = item.optString("item_id").ifBlank { return convo }
         val senderId = item.opt("user_id")?.toString().orEmpty()
         val fromMe = senderId == me
         val sender = if (fromMe) "me" else if (isGroup) senderId.ifBlank { convo.address } else convo.address
@@ -360,9 +380,9 @@ class InstagramTransport(
         // first participant. Do this before the dedup return.
         if (repo.messageByExternal(ID, itemId) != null) {
             if (isGroup) repo.setSenderByExternal(ID, itemId, sender)
-            return
+            return convo
         }
-        val r = render(item) ?: return
+        val r = render(item) ?: return convo
         val tsMicros = item.optLong("timestamp", 0L)
         val timestamp = if (tsMicros > 0) tsMicros / 1000 else System.currentTimeMillis()
 
@@ -425,6 +445,10 @@ class InstagramTransport(
                 isGroup = isGroup,
                 groupTitle = if (isGroup) targetConvo.title else null,
             )
+        }
+        return when (stored) {
+            is com.sidephone.aviary.data.RecordMessageOutcome.Inserted -> stored.conversation
+            is com.sidephone.aviary.data.RecordMessageOutcome.Skipped -> stored.conversation ?: convo
         }
     }
 
@@ -840,6 +864,7 @@ class InstagramTransport(
     companion object {
         const val ID = "instagram"
         private const val TAG = "InstagramTransport"
+        internal const val MSG_RELOGIN = "Log in to Instagram again"
         val TwoFactorNeeded = IllegalStateException("two_factor_required")
         /** Thread/system events that are not user messages and should remain skipped. */
         private val SKIPPED_ITEM_TYPES = setOf(

@@ -67,8 +67,29 @@ class MediaStore internal constructor(private val dir: File) {
      */
     fun enforceBudget(maxBytes: Long = DEFAULT_BUDGET_BYTES, protectedPaths: Set<String> = emptySet()) {
         val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
-        var total = files.sumOf { it.length() }
+        val total = files.sumOf { it.length() }
         if (total <= maxBytes) return
+        evictOldest(files, total, maxBytes, protectedPaths)
+    }
+
+    /** Lazy variant: only resolves [loadProtectedPaths] when the store actually exceeds [maxBytes]. */
+    suspend fun enforceBudget(
+        maxBytes: Long = DEFAULT_BUDGET_BYTES,
+        loadProtectedPaths: suspend () -> Set<String>,
+    ) {
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
+        val total = files.sumOf { it.length() }
+        if (total <= maxBytes) return
+        evictOldest(files, total, maxBytes, loadProtectedPaths())
+    }
+
+    private fun evictOldest(
+        files: List<File>,
+        initialBytes: Long,
+        maxBytes: Long,
+        protectedPaths: Set<String>,
+    ) {
+        var total = initialBytes
         for (f in files.sortedBy { it.lastModified() }) {
             if (total <= maxBytes) break
             if (f.absolutePath in protectedPaths ||

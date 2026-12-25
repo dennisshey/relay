@@ -30,6 +30,7 @@ class ContactNames(context: Context) {
     fun get(id: String): String? = cache[id]
 
     fun put(id: String, name: String) {
+        if (cache[id] == name) return
         cache[id] = name
         prefs.edit().putString(id, name).apply()
     }

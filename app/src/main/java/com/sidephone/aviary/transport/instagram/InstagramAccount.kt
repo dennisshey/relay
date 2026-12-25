@@ -24,8 +24,10 @@ class InstagramAccount(context: Context) {
 
     private fun str(key: String) = object {
         operator fun getValue(t: Any?, p: Any?): String? = prefs.getString(key, null)
-        operator fun setValue(t: Any?, p: Any?, v: String?) =
+        operator fun setValue(t: Any?, p: Any?, v: String?) {
+            if (prefs.getString(key, null) == v) return
             prefs.edit().apply { if (v == null) remove(key) else putString(key, v) }.apply()
+        }
     }
 
     var userId: String? by str("user_id")

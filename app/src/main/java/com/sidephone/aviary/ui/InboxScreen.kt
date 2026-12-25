@@ -85,9 +85,11 @@ fun InboxScreen(
     onOpenArchived: () -> Unit,
     onRequestDefaultSms: () -> Unit,
 ) {
-    val activeConversations by app.repository.conversations().collectAsState(initial = emptyList())
-    val archivedConversations by app.repository.archivedConversations().collectAsState(initial = emptyList())
     val allNonHidden by app.repository.allNonHiddenConversations().collectAsState(initial = emptyList())
+    val activeConversations = remember(allNonHidden) { allNonHidden.filter { !it.archived } }
+    val archivedConversations = remember(allNonHidden) {
+        allNonHidden.filter { it.archived }.sortedByDescending { it.lastMessageAt }
+    }
     val smsStatus by app.smsTransport.status.collectAsState()
     var tab by remember { mutableStateOf(InboxCategory.PRIMARY) }
     var searchOpen by remember { mutableStateOf(false) }

@@ -369,6 +369,10 @@ class UnifiedRepository internal constructor(
     suspend fun failedOutgoing(): List<MessageEntity> =
         messagesDao.outgoingWithStatus(MessageStatus.FAILED)
 
+    /** Reactive list of failed outgoing message ids, backed by index_messages_outgoing_status. */
+    fun failedOutgoingIds(): Flow<List<Long>> =
+        messagesDao.observeOutgoingIdsWithStatus(MessageStatus.FAILED)
+
     /** Outgoing rows still marked in-flight. There is no SENDING status; PENDING is that state. */
     suspend fun pendingOutgoing(): List<MessageEntity> =
         messagesDao.outgoingWithStatus(MessageStatus.PENDING)

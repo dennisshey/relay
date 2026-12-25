@@ -107,6 +107,7 @@ class AviaryProtocolStore internal constructor(
     /** Cache a contact's 32-byte profile key so GroupV2 creation can add them directly. */
     internal fun saveProfileKey(aci: String, key: ByteArray) {
         if (aci.isBlank() || key.size != 32) return
+        if (profileKey(aci)?.contentEquals(key) == true) return
         put("$PROFILE_KEY$aci", key)
     }
 
@@ -117,11 +118,12 @@ class AviaryProtocolStore internal constructor(
 
     /** Persist a full prekey set and its ids before anything is uploaded, so a retry uploads the same keys. */
     internal fun commitIdentityMaterial(keys: IdentityKeys) {
-        storeSignedPreKey(keys.signedPreKey.id, keys.signedPreKey)
-        storeKyberPreKey(keys.lastResortKyberPreKey.id, keys.lastResortKyberPreKey)
-        keys.oneTimePreKeys.forEach { storePreKey(it.id, it) }
-        keys.oneTimeKyberPreKeys.forEach { storeKyberPreKey(it.id, it) }
+        // Persist all prekey records + metadata in one atomic commit before mutating in-memory state.
         commitIdentityMaterialRecords(stringPrefs(), keyPrefix, keys.toSerializedMaterial())
+        super.storeSignedPreKey(keys.signedPreKey.id, keys.signedPreKey)
+        super.storeKyberPreKey(keys.lastResortKyberPreKey.id, keys.lastResortKyberPreKey)
+        keys.oneTimePreKeys.forEach { super.storePreKey(it.id, it) }
+        keys.oneTimeKyberPreKeys.forEach { super.storeKyberPreKey(it.id, it) }
     }
 
     internal fun loadIdentityMaterial(identity: IdentityKeyPair, registrationId: Int): IdentityKeys? {
