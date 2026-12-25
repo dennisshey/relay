@@ -130,6 +130,25 @@ class SignalQrServerTest {
     }
 
     @Test
+    fun getSucceedsWhileEightIdleSocketsAreHeldOpen() {
+        val server = SignalQrServer.start(realisticUri, loopback)
+        val idleSockets = mutableListOf<Socket>()
+        try {
+            repeat(8) {
+                idleSockets += Socket("127.0.0.1", server.port)
+            }
+            val res = sendRaw(server.port, "GET /${server.token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assertEquals("HTTP/1.1 200 OK", res.statusLine)
+        } finally {
+            for (sock in idleSockets) {
+                runCatching { sock.close() }
+            }
+            server.stop()
+            assertTrue(server.awaitStopped())
+        }
+    }
+
+    @Test
     fun slowDripClientIsCutOffByOverallRequestDeadline() {
         val deadlineMs = 250L
         val server = SignalQrServer.start(realisticUri, loopback, requestDeadlineMs = deadlineMs)
@@ -175,8 +194,7 @@ class SignalQrServerTest {
                 sock.shutdownOutput()
                 readResponse(sock)
             }
-            assertNotEquals("HTTP/1.1 200 OK", res.statusLine)
-            assertTrue(res.statusLine == "HTTP/1.1 400 Bad Request" || res.statusLine.isEmpty())
+            assertEquals("HTTP/1.1 400 Bad Request", res.statusLine)
         } finally {
             server.stop()
             assertTrue(server.awaitStopped())
@@ -245,6 +263,25 @@ class SignalQrServerTest {
             connected = false
         }
         assertFalse(connected)
+    }
+
+    @Test
+    fun stopReleasesListenSocketBeforeReturning() {
+        repeat(200) { iteration ->
+            val server = SignalQrServer.start(realisticUri, loopback)
+            val port = server.port
+            server.stop()
+            var connected = false
+            try {
+                Socket("127.0.0.1", port).use { connected = true }
+            } catch (_: IOException) {
+                connected = false
+            }
+            assertFalse("Connected to stopped server on iteration $iteration (port $port)", connected)
+            // Idempotent second stop call.
+            server.stop()
+            assertTrue(server.awaitStopped())
+        }
     }
 
     @Test

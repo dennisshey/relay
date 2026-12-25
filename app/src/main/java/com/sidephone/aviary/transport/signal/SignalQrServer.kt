@@ -39,7 +39,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 private const val QUIET_ZONE_MODULES = 4
 private const val DEFAULT_REQUEST_DEADLINE_MS = 5_000L
-private const val DEFAULT_MAX_WORKERS = 4
+private const val DEFAULT_MAX_WORKERS = 16
+private const val STOP_JOIN_TIMEOUT_MS = 2_000L
 private const val DEFAULT_RETRY_INTERVAL_MS = 2_000L
 private const val MAX_REQUEST_BYTES = 8 * 1024
 private const val TOKEN_BYTES = 12
@@ -196,18 +197,28 @@ internal class SignalQrServer private constructor(
     }
 
     fun stop() {
-        if (!stopped.compareAndSet(false, true)) return
-        runCatching { serverSocket.close() }
-        workers.shutdownNow()
-        for (client in activeClients) {
-            runCatching { client.close() }
+        if (stopped.compareAndSet(false, true)) {
+            runCatching { serverSocket.close() }
+            workers.shutdownNow()
+            for (client in activeClients) {
+                runCatching { client.close() }
+            }
+            activeClients.clear()
         }
-        activeClients.clear()
+        if (Thread.currentThread() !== acceptThread) {
+            try {
+                acceptThread.join(STOP_JOIN_TIMEOUT_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 
     internal fun awaitStopped(timeoutMs: Long = 2_000): Boolean {
         val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        acceptThread.join(timeoutMs)
+        if (Thread.currentThread() !== acceptThread) {
+            acceptThread.join(timeoutMs)
+        }
         val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(1L)
         val poolTerminated = workers.awaitTermination(remainingMs, TimeUnit.MILLISECONDS)
         return !acceptThread.isAlive && poolTerminated
