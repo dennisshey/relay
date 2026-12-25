@@ -742,7 +742,7 @@ class IMessageTransport(
             runCatching { refreshContacts() }.onFailure { Log.w(TAG, "refresh contacts failed", it) }
             registerContactsObserver()
             runCatching { loadProfile() }.onFailure { Log.w(TAG, "load profile failed", it) }
-            var pollFaults = 0
+            var pollState = ImessagePollState()
             while (isActive) {
                 val startedNanos = System.nanoTime()
                 val outcome = try {
@@ -765,8 +765,8 @@ class IMessageTransport(
                     Log.e(TAG, "poll loop", t)
                     ImessagePollResult.Failure
                 }
-                val (waitMs, nextFaults) = ImessagePollPolicy.nextStep(outcome, pollFaults)
-                pollFaults = nextFaults
+                val (waitMs, nextState) = ImessagePollPolicy.nextStep(outcome, pollState)
+                pollState = nextState
                 if (waitMs > 0L) delay(waitMs)
             }
         }
@@ -1345,27 +1345,51 @@ internal sealed class ImessagePollResult {
     data object Failure : ImessagePollResult()
 }
 
+internal data class ImessagePollState(
+    val consecutiveFaults: Int = 0,
+    val consecutiveFastEmpties: Int = 0,
+)
+
 internal object ImessagePollPolicy {
     const val POLL_TIMEOUT_MS = 30_000L
-    const val FAST_EMPTY_THRESHOLD_MS = 1_000L
+    const val FAST_EMPTY_THRESHOLD_MS = 100L
+    const val FAST_EMPTY_STREAK_LIMIT = 5
     const val INITIAL_BACKOFF_MS = 1_000L
     const val MAX_BACKOFF_MS = 60_000L
 
     /**
-     * Decide delay and next fault streak after one nativePoll() call.
-     * Delivered messages and normal-duration empty polls reset backoff with 0 ms delay.
-     * Errors and fast empty returns (< 1 s, e.g. closed broadcast channel) back off 1 s -> 60 s.
+     * Decide delay and next poll state after one nativePoll() call.
+     * Delivered messages and empty polls taking >= 100 ms reset both the fast-empty streak
+     * and backoff with 0 ms delay.
+     * Errors back off immediately (1 s -> 60 s).
+     * Tight empty returns (< 100 ms, e.g. delivery/read receipts or ignored packets) pass with
+     * 0 ms delay for the first 4 consecutive empties; starting on the 5th consecutive tight empty,
+     * exponential backoff (1 s -> 60 s) engages to guard against a closed-channel spin.
      */
-    fun nextStep(result: ImessagePollResult, consecutiveFaults: Int): Pair<Long, Int> = when (result) {
-        ImessagePollResult.Message -> 0L to 0
+    fun nextStep(
+        result: ImessagePollResult,
+        state: ImessagePollState = ImessagePollState(),
+    ): Pair<Long, ImessagePollState> = when (result) {
+        ImessagePollResult.Message -> 0L to ImessagePollState()
         is ImessagePollResult.Empty -> {
             if (result.elapsedMs < FAST_EMPTY_THRESHOLD_MS) {
-                backoffMs(consecutiveFaults) to (consecutiveFaults + 1)
+                val nextStreak = state.consecutiveFastEmpties + 1
+                if (nextStreak < FAST_EMPTY_STREAK_LIMIT) {
+                    0L to state.copy(consecutiveFastEmpties = nextStreak)
+                } else {
+                    backoffMs(state.consecutiveFaults) to ImessagePollState(
+                        consecutiveFaults = state.consecutiveFaults + 1,
+                        consecutiveFastEmpties = nextStreak,
+                    )
+                }
             } else {
-                0L to 0
+                0L to ImessagePollState()
             }
         }
-        ImessagePollResult.Failure -> backoffMs(consecutiveFaults) to (consecutiveFaults + 1)
+        ImessagePollResult.Failure -> backoffMs(state.consecutiveFaults) to ImessagePollState(
+            consecutiveFaults = state.consecutiveFaults + 1,
+            consecutiveFastEmpties = 0,
+        )
     }
 
     fun backoffMs(consecutiveFaults: Int): Long {
