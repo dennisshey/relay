@@ -73,15 +73,18 @@ class SignalTransport(
     )
     override val status: StateFlow<TransportStatus> = _status
 
-    private val _linkState = MutableStateFlow<LinkState>(LinkState.Idle)
-    val linkState: StateFlow<LinkState> = _linkState
-
     private val qrServer = SignalQrServerHolder(scope)
     val qrShareUrl: StateFlow<String?> = qrServer.shareUrl
 
+    private val linkStateQr = LinkStateQrCoordinator(
+        qrOnState = qrServer::onLinkState,
+        qrStop = qrServer::stop,
+    )
+    val linkState: StateFlow<LinkState> = linkStateQr.linkState
+
     init {
         scope.launch(Dispatchers.IO) {
-            linkState.collect { qrServer.onLinkState(it) }
+            linkState.collect { linkStateQr.syncQrToCurrentState() }
         }
     }
 
@@ -130,8 +133,7 @@ class SignalTransport(
         synchronized(this) {
             stopReceiving()
             authRejected = false
-            qrServer.stop()
-            _linkState.value = LinkState.Idle
+            linkStateQr.resetAndStopQr()
             aciStoreCache = null
             pniStoreCache = null
         }
@@ -182,7 +184,7 @@ class SignalTransport(
     /** Opens the authenticated receive websocket. Idempotent and thread-safe. */
     @Synchronized
     fun startReceiving() {
-        if (!account.isRegistered || receiver != null || authRejected || isLinkingInProgress(_linkState.value)) return
+        if (!account.isRegistered || receiver != null || authRejected || isLinkingInProgress(linkState.value)) return
         lateinit var created: SignalReceiver
         created = SignalReceiver(
             context, account, repo, scope, contactNames, avatarStore, mediaStore, aciStore(), pniStore(),
@@ -204,9 +206,7 @@ class SignalTransport(
                     receiver = null
                     authRejected = true
                     _status.value = TransportStatus.NeedsSetup(UNLINKED_STATUS_MESSAGE)
-                    if (_linkState.value is LinkState.Linked) {
-                        _linkState.value = LinkState.Idle
-                    }
+                    linkStateQr.clearLinkedToIdle()
                 }
             },
         )
@@ -749,30 +749,23 @@ class SignalTransport(
     }
 
     fun beginLinking() {
-        provisioning.cancel()
-        _linkState.value = LinkState.Connecting
-        stopReceiving()
         provisioning.start()
+        linkStateQr.stopQrUnlessAwaitingScan()
     }
 
     fun cancelLinking() {
         provisioning.cancel()
-        qrServer.stop()
-        val current = _linkState.value
-        val next = if (current !is LinkState.Linked && current !is LinkState.Registering) {
-            LinkState.Idle.also { _linkState.value = it }
-        } else {
-            current
-        }
+        val next = linkStateQr.cancelAndStopQr()
         if (shouldResumeReceivingAfterLinking(next, account.isRegistered, authRejected)) {
             startReceiving()
         }
     }
 
     private fun onLinkStateChanged(state: LinkState) {
-        _linkState.value = state
-        if (shouldResumeReceivingAfterLinking(state, account.isRegistered, authRejected)) {
-            startReceiving()
+        linkStateQr.setState(state)
+        when {
+            state is LinkState.Connecting -> stopReceiving()
+            shouldResumeReceivingAfterLinking(state, account.isRegistered, authRejected) -> startReceiving()
         }
     }
 
@@ -791,7 +784,7 @@ class SignalTransport(
         val pniPublic = MiniProto.bytesField(pm, 11)
         val pniPrivate = MiniProto.bytesField(pm, 12)
 
-        _linkState.value = LinkState.Registering
+        linkStateQr.setState(LinkState.Registering)
         _status.value = TransportStatus.Linking("Registering device with Signal…")
 
         scope.launch {
@@ -809,7 +802,7 @@ class SignalTransport(
                 )
             }.onSuccess {
                 authRejected = false
-                _linkState.value = LinkState.Linked(account.number ?: number, account.deviceId)
+                linkStateQr.setState(LinkState.Linked(account.number ?: number, account.deviceId))
                 _status.value = TransportStatus.Linking(
                     "Linked as device ${account.deviceId} for ${account.number} — connecting…"
                 )
@@ -918,6 +911,77 @@ internal sealed interface ProvisioningCloseAction {
     data object Ignore : ProvisioningCloseAction
     data class Replace(val delayMs: Long, val consecutiveFailures: Int) : ProvisioningCloseAction
     data class Fail(val message: String) : ProvisioningCloseAction
+}
+
+/**
+ * Serializes [SignalTransport.LinkState] updates with QR server lifecycle changes so a delayed
+ * collector delivery of an older [SignalTransport.LinkState.AwaitingScan] cannot restart the QR
+ * server after cancel/reset or override a newer state.
+ *
+ * Lock ordering in [SignalTransport] is strictly:
+ * `ProvisioningSessionManager.lock` -> `SignalTransport` monitor -> `LinkStateQrCoordinator.lock` -> `SignalQrServerHolder`.
+ */
+internal class LinkStateQrCoordinator(
+    private val qrOnState: (SignalTransport.LinkState) -> Unit,
+    private val qrStop: () -> Unit,
+) {
+    private val lock = Any()
+    private val _linkState = MutableStateFlow<SignalTransport.LinkState>(SignalTransport.LinkState.Idle)
+    val linkState: StateFlow<SignalTransport.LinkState> = _linkState
+
+    fun setState(state: SignalTransport.LinkState) {
+        synchronized(lock) {
+            _linkState.value = state
+        }
+    }
+
+    /** Apply the current [linkState] (never a stale collected value) to the QR server under [lock]. */
+    fun syncQrToCurrentState() {
+        synchronized(lock) {
+            qrOnState(_linkState.value)
+        }
+    }
+
+    /** Stop the QR server unless [linkState] has already advanced to [SignalTransport.LinkState.AwaitingScan]. */
+    fun stopQrUnlessAwaitingScan() {
+        synchronized(lock) {
+            if (_linkState.value !is SignalTransport.LinkState.AwaitingScan) {
+                qrStop()
+            }
+        }
+    }
+
+    /**
+     * Cancel linking state and stop the QR server atomically with respect to collector updates.
+     * Preserves [SignalTransport.LinkState.Linked] and [SignalTransport.LinkState.Registering].
+     */
+    fun cancelAndStopQr(): SignalTransport.LinkState = synchronized(lock) {
+        val current = _linkState.value
+        val next = if (current !is SignalTransport.LinkState.Linked && current !is SignalTransport.LinkState.Registering) {
+            SignalTransport.LinkState.Idle.also { _linkState.value = it }
+        } else {
+            current
+        }
+        qrStop()
+        next
+    }
+
+    /** Reset state to [SignalTransport.LinkState.Idle] and stop the QR server atomically. */
+    fun resetAndStopQr() {
+        synchronized(lock) {
+            _linkState.value = SignalTransport.LinkState.Idle
+            qrStop()
+        }
+    }
+
+    /** Clear [SignalTransport.LinkState.Linked] back to [SignalTransport.LinkState.Idle] on auth rejection. */
+    fun clearLinkedToIdle() {
+        synchronized(lock) {
+            if (_linkState.value is SignalTransport.LinkState.Linked) {
+                _linkState.value = SignalTransport.LinkState.Idle
+            }
+        }
+    }
 }
 
 /** Whether a Signal linking attempt is currently in progress. */
