@@ -105,6 +105,54 @@ class InstagramPollTest {
         assertTrue(gate.tryEnter())
     }
 
+    @Test fun terminalAuthFailuresStopPollingWithoutFanOutAndKeepPlain403And429OnBackoff() {
+        // HTTP 401 -> terminal stop.
+        val unauthorized = InstagramPoll.afterInbox(401, """{"status":"fail"}""", known, 0, 1.0)
+        assertEquals("http_401", unauthorized.terminalAuthReason)
+        assertEquals(null, unauthorized.delayMs)
+        assertEquals(1, unauthorized.inboxGets)
+        assertTrue(unauthorized.threadIds.isEmpty())
+
+        // HTTP 403 with login_required -> terminal stop (both JSON message and plain body).
+        val forbiddenLogin = InstagramPoll.afterInbox(403, """{"message":"login_required","status":"fail"}""", known, 0, 1.0)
+        assertEquals("login_required", forbiddenLogin.terminalAuthReason)
+        assertEquals(null, forbiddenLogin.delayMs)
+
+        val forbiddenPlain = InstagramPoll.afterInbox(403, "error: login_required", known, 0, 1.0)
+        assertEquals("login_required", forbiddenPlain.terminalAuthReason)
+        assertEquals(null, forbiddenPlain.delayMs)
+
+        // Any status with message or status in terminal markers -> terminal stop.
+        for (marker in listOf("login_required", "challenge_required", "checkpoint_required", "consent_required")) {
+            val byMsg = InstagramPoll.classifyInboxResponse(400, """{"message":"$marker","status":"fail"}""")
+            assertEquals(InstagramPoll.InboxDecision.StopAuth(marker), byMsg)
+            val byStatus = InstagramPoll.classifyInboxResponse(200, """{"status":"$marker"}""")
+            assertEquals(InstagramPoll.InboxDecision.StopAuth(marker), byStatus)
+        }
+
+        // Plain 403 without markers keeps existing backoff.
+        val plain403 = InstagramPoll.afterInbox(403, """{"message":"rate limit","status":"fail"}""", known, 0, 1.0)
+        assertEquals(null, plain403.terminalAuthReason)
+        assertEquals(30_000L, plain403.delayMs)
+
+        // 429 always keeps existing backoff.
+        val rateLimited = InstagramPoll.afterInbox(429, """{"message":"login_required","status":"fail"}""", known, 1, 1.0)
+        assertEquals(null, rateLimited.terminalAuthReason)
+        assertEquals(60_000L, rateLimited.delayMs)
+
+        // Normal 200 inbox whose DM text happens to contain "login_required" must NOT trip circuit breaker.
+        val dmBody = """{"status":"ok","inbox":{"threads":[{"thread_id":"t1","items":[{"text":"login_required"}]}]}}"""
+        assertEquals(InstagramPoll.InboxDecision.Continue, InstagramPoll.classifyInboxResponse(200, dmBody))
+
+        // pollOnce makes only 1 GET on terminal auth failure (no general/pending fan-out).
+        val authApi = FakeInstagramApi(401)
+        val authFetch = InstagramPoll.pollOnce(authApi, InstagramPoll.PollGate(), 0, 1.0)!!
+        assertEquals(listOf("inbox:primary"), authApi.calls)
+        assertEquals("http_401", authFetch.outcome.terminalAuthReason)
+        assertEquals(null, authFetch.general)
+        assertEquals(null, authFetch.pending)
+    }
+
     private class FakeInstagramApi(private val status: Int) : InstagramPoll.InboxSource {
         val calls = mutableListOf<String>()
         var block: (() -> Unit)? = null

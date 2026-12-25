@@ -20,20 +20,24 @@ import javax.net.ssl.X509TrustManager
 object SignalTrust {
 
     @Volatile private var cached: Pair<javax.net.ssl.SSLSocketFactory, X509TrustManager>? = null
+    @Volatile private var cachedClient: OkHttpClient? = null
 
     private fun trust(context: Context): Pair<javax.net.ssl.SSLSocketFactory, X509TrustManager> {
         cached?.let { return it }
-        val keyStore = KeyStore.getInstance("BKS", BouncyCastleProvider())
-        context.resources.openRawResource(R.raw.whisper_store).use { input ->
-            keyStore.load(input, "whisper".toCharArray())
+        return synchronized(this) {
+            cached?.let { return@synchronized it }
+            val keyStore = KeyStore.getInstance("BKS", BouncyCastleProvider())
+            (context.applicationContext ?: context).resources.openRawResource(R.raw.whisper_store).use { input ->
+                keyStore.load(input, "whisper".toCharArray())
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(keyStore)
+            val trustManager = tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(trustManager), null)
+            }
+            (sslContext.socketFactory to trustManager).also { cached = it }
         }
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-        tmf.init(keyStore)
-        val trustManager = tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
-        val sslContext = SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf(trustManager), null)
-        }
-        return (sslContext.socketFactory to trustManager).also { cached = it }
     }
 
     /**
@@ -43,13 +47,18 @@ object SignalTrust {
      * themselves alive with Signal's own application-level /v1/keepalive request.
      */
     fun okHttpClient(context: Context): OkHttpClient {
-        val (factory, trustManager) = trust(context)
-        return OkHttpClient.Builder()
-            .sslSocketFactory(factory, trustManager)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .callTimeout(60, TimeUnit.SECONDS)
-            .build()
+        cachedClient?.let { return it }
+        return synchronized(this) {
+            cachedClient?.let { return@synchronized it }
+            val (factory, trustManager) = trust(context)
+            OkHttpClient.Builder()
+                .sslSocketFactory(factory, trustManager)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .callTimeout(60, TimeUnit.SECONDS)
+                .build()
+                .also { cachedClient = it }
+        }
     }
 }

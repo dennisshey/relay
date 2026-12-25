@@ -698,7 +698,9 @@ class IMessageTransport(
     private fun onRegistered() {
         // Remember we completed setup, so future launches reuse the saved certificate instead of
         // re-activating (see start()).
-        prefs.edit().putBoolean(KEY_REGISTERED, true).apply()
+        if (!prefs.getBoolean(KEY_REGISTERED, false)) {
+            prefs.edit().putBoolean(KEY_REGISTERED, true).apply()
+        }
         _setup.value = SetupState.Ready
         _status.value = TransportStatus.Ready
         startPolling()
@@ -740,19 +742,32 @@ class IMessageTransport(
             runCatching { refreshContacts() }.onFailure { Log.w(TAG, "refresh contacts failed", it) }
             registerContactsObserver()
             runCatching { loadProfile() }.onFailure { Log.w(TAG, "load profile failed", it) }
+            var pollState = ImessagePollState()
             while (isActive) {
-                try {
-                    val res = json(ImessageNative.nativePoll(30_000))
+                val startedNanos = System.nanoTime()
+                val outcome = try {
+                    val res = json(ImessageNative.nativePoll(ImessagePollPolicy.POLL_TIMEOUT_MS))
                     if (res.optBoolean("ok")) {
                         if (!res.optBoolean("empty", true)) {
                             handleIncoming(res)
+                            ImessagePollResult.Message
+                        } else {
+                            val elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000L
+                            ImessagePollResult.Empty(elapsedMs)
                         }
                     } else {
                         Log.w(TAG, "poll error: ${res.optString("error")}")
+                        ImessagePollResult.Failure
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (t: Throwable) {
                     Log.e(TAG, "poll loop", t)
+                    ImessagePollResult.Failure
                 }
+                val (waitMs, nextState) = ImessagePollPolicy.nextStep(outcome, pollState)
+                pollState = nextState
+                if (waitMs > 0L) delay(waitMs)
             }
         }
     }
@@ -1172,6 +1187,8 @@ class IMessageTransport(
     // Re-sync contact names/photos for iMessage threads whenever the address book changes, so a
     // contact saved after the thread was created stops showing as a bare number/handle.
     @Volatile private var contactsObserver: android.database.ContentObserver? = null
+    private val contactsSyncLock = Any()
+    private var contactsSyncJob: Job? = null
 
     /** Re-resolve each 1:1 iMessage thread against contacts: fill in a name saved after the thread
      *  was created, and cache the contact photo. Group chats keep their participant-list key. */
@@ -1205,7 +1222,13 @@ class IMessageTransport(
         if (contactsObserver != null) return
         val obs = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                scope.launch { runCatching { refreshContacts() } }
+                synchronized(contactsSyncLock) {
+                    contactsSyncJob?.cancel()
+                    contactsSyncJob = scope.launch {
+                        delay(CONTACTS_DEBOUNCE_MS)
+                        runCatching { refreshContacts() }
+                    }
+                }
             }
         }
         runCatching {
@@ -1259,11 +1282,12 @@ class IMessageTransport(
 
     private fun ensureInit(macConfig: String): InitResult {
         return try {
+            val wasInitialized = initialized
             val libDir = ImessageNative.prepareLibDir(context)
             val configDir = ImessageNative.configDir(context)
             val res = json(ImessageNative.nativeInit(macConfig, libDir, configDir))
             initialized = res.optBoolean("ok")
-            if (initialized) {
+            if (initialized && !wasInitialized) {
                 try {
                     val ok = json(ImessageNative.nativeTestAnisette()).optBoolean("ok")
                     Log.i(TAG, "nativeTestAnisette ok=$ok")
@@ -1304,6 +1328,7 @@ class IMessageTransport(
     companion object {
         const val ID = "imessage"
         private const val TAG = "IMessageTransport"
+        private const val CONTACTS_DEBOUNCE_MS = 3_000L
         private const val KEY_CONFIG = "mac_config"
         private const val KEY_CLEANED = "cleaned_keys_v3"
         private const val KEY_REGISTERED = "imessage_registered"
@@ -1311,5 +1336,67 @@ class IMessageTransport(
         private const val KEY_NAC_CHECKED = "nac_checked_v1"
         private const val KEY_MY_PROFILE = "name_photo_profile"
         private const val KEY_PROFILE_SHARED = "name_photo_shared"
+    }
+}
+
+internal sealed class ImessagePollResult {
+    data object Message : ImessagePollResult()
+    data class Empty(val elapsedMs: Long) : ImessagePollResult()
+    data object Failure : ImessagePollResult()
+}
+
+internal data class ImessagePollState(
+    val consecutiveFaults: Int = 0,
+    val consecutiveFastEmpties: Int = 0,
+)
+
+internal object ImessagePollPolicy {
+    const val POLL_TIMEOUT_MS = 30_000L
+    const val FAST_EMPTY_THRESHOLD_MS = 100L
+    const val FAST_EMPTY_STREAK_LIMIT = 5
+    const val INITIAL_BACKOFF_MS = 1_000L
+    const val MAX_BACKOFF_MS = 60_000L
+
+    /**
+     * Decide delay and next poll state after one nativePoll() call.
+     * Delivered messages and empty polls taking >= 100 ms reset both the fast-empty streak
+     * and backoff with 0 ms delay.
+     * Errors back off immediately (1 s -> 60 s).
+     * Tight empty returns (< 100 ms, e.g. delivery/read receipts or ignored packets) pass with
+     * 0 ms delay for the first 4 consecutive empties; starting on the 5th consecutive tight empty,
+     * exponential backoff (1 s -> 60 s) engages to guard against a closed-channel spin.
+     */
+    fun nextStep(
+        result: ImessagePollResult,
+        state: ImessagePollState = ImessagePollState(),
+    ): Pair<Long, ImessagePollState> = when (result) {
+        ImessagePollResult.Message -> 0L to ImessagePollState()
+        is ImessagePollResult.Empty -> {
+            if (result.elapsedMs < FAST_EMPTY_THRESHOLD_MS) {
+                val nextStreak = state.consecutiveFastEmpties + 1
+                if (nextStreak < FAST_EMPTY_STREAK_LIMIT) {
+                    0L to state.copy(consecutiveFastEmpties = nextStreak)
+                } else {
+                    backoffMs(state.consecutiveFaults) to ImessagePollState(
+                        consecutiveFaults = state.consecutiveFaults + 1,
+                        consecutiveFastEmpties = nextStreak,
+                    )
+                }
+            } else {
+                0L to ImessagePollState()
+            }
+        }
+        ImessagePollResult.Failure -> backoffMs(state.consecutiveFaults) to ImessagePollState(
+            consecutiveFaults = state.consecutiveFaults + 1,
+            consecutiveFastEmpties = 0,
+        )
+    }
+
+    fun backoffMs(consecutiveFaults: Int): Long {
+        var delay = INITIAL_BACKOFF_MS
+        repeat(consecutiveFaults.coerceIn(0, 10)) {
+            delay = (delay * 2L).coerceAtMost(MAX_BACKOFF_MS)
+        }
+        return delay
     }
 }

@@ -27,9 +27,13 @@ import com.sidephone.aviary.transport.MessageTransport
 import com.sidephone.aviary.transport.TransportStatus
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class SmsTransport(
@@ -47,6 +51,10 @@ class SmsTransport(
     // Re-sync contact names/photos whenever the address book changes, so a number you just saved
     // stops showing as a bare number without needing an app restart.
     @Volatile private var contactsObserver: android.database.ContentObserver? = null
+    private val contactsSyncLock = Any()
+    private var contactsSyncJob: Job? = null
+    private val importMutex = Mutex()
+    @Volatile private var initialImportDone = false
     private val smsParts = SmsPartTracker(File(context.filesDir, "sms_parts.json"))
 
     private val _status = MutableStateFlow<TransportStatus>(
@@ -72,9 +80,14 @@ class SmsTransport(
             _status.value = TransportStatus.NeedsSetup("Grant SMS permissions")
             return
         }
-        syncFromTelephony()
-        runCatching { importMmsThreads() }
-        runCatching { syncContacts() }
+        importMutex.withLock {
+            if (!initialImportDone) {
+                syncFromTelephony()
+                runCatching { importMmsThreads() }
+                runCatching { syncContacts() }
+                initialImportDone = true
+            }
+        }
         registerContactsObserver()
         _status.value = TransportStatus.Ready
     }
@@ -227,7 +240,13 @@ class SmsTransport(
         if (contactsObserver != null) return
         val obs = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                scope.launch { runCatching { syncContacts() } }
+                synchronized(contactsSyncLock) {
+                    contactsSyncJob?.cancel()
+                    contactsSyncJob = scope.launch {
+                        delay(CONTACTS_DEBOUNCE_MS)
+                        runCatching { syncContacts() }
+                    }
+                }
             }
         }
         runCatching {
@@ -888,6 +907,7 @@ class SmsTransport(
 
     companion object {
         const val ID = "sms"
+        private const val CONTACTS_DEBOUNCE_MS = 3_000L
         /** Android's own fallback when the carrier config doesn't say. */
         private const val DEFAULT_MMS_MAX_BYTES = 300 * 1024
         /** Room left for PDU headers and part headers. */

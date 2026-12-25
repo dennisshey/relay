@@ -456,6 +456,21 @@ class SignalQrServerTest {
     }
 
     @Test
+    fun qrRetryDelayBacksOffFromInjectedIntervalUpToCap() {
+        assertEquals(2_000L, qrRetryDelayMs(0))
+        assertEquals(4_000L, qrRetryDelayMs(1))
+        assertEquals(8_000L, qrRetryDelayMs(2))
+        assertEquals(15_000L, qrRetryDelayMs(3))
+        assertEquals(15_000L, qrRetryDelayMs(10))
+
+        assertEquals(50L, qrRetryDelayMs(0, initialMs = 50L))
+        assertEquals(100L, qrRetryDelayMs(1, initialMs = 50L))
+        assertEquals(200L, qrRetryDelayMs(2, initialMs = 50L))
+        assertEquals(400L, qrRetryDelayMs(3, initialMs = 50L))
+        assertEquals(400L, qrRetryDelayMs(6, initialMs = 50L))
+    }
+
+    @Test
     fun coordinatorStaleCollectedAwaitingScanCannotRestartQrServerAfterCancel() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val holder = SignalQrServerHolder(scope = scope, bindAddressProvider = { loopback })

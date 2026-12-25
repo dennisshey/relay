@@ -13,7 +13,9 @@ import com.sidephone.aviary.data.MessageStatus
 import com.sidephone.aviary.data.UnifiedRepository
 import com.sidephone.aviary.transport.signal.SignalVerificationRequired
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -41,8 +43,16 @@ class Outbox(
 ) {
     private val flushMutex = Mutex()
     private val sweeper = OutboxSweeper(RoomOutboxStore(repo), transports)
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     fun start() {
+        scope.launch {
+            runCatching {
+                repo.failedOutgoingIds().distinctUntilChanged().collect {
+                    wakeSignal.trySend(Unit)
+                }
+            }.onFailure { Log.w(TAG, "failed-outbox observer stopped", it) }
+        }
         scope.launch {
             // Retry as soon as any internet-capable network becomes available. This does not
             // forget how many attempts a message already used, and it does not revive a stale one.
@@ -60,10 +70,9 @@ class Outbox(
             }.onFailure { Log.w(TAG, "network callback registration failed", it) }
 
             // One startup sweep (process start, which is also what BOOT_COMPLETED and
-            // MY_PACKAGE_REPLACED cause), then a slow periodic pass over whatever is still
-            // inside the window. startedAt stays the original process start: a sweep that
-            // retries after the 60s delay must not treat a send begun in this process as
-            // interrupted.
+            // MY_PACKAGE_REPLACED cause), then run the 60s periodic pass only while at least
+            // one failed outgoing message is still eligible for automatic retry. Otherwise park
+            // until a failure, network recovery, flush(), or verification resume wakes us.
             val startedAt = System.currentTimeMillis()
             var swept = false
             while (isActive) {
@@ -72,16 +81,33 @@ class Outbox(
                     val ok = runCatching { guardedSweep(now, startedAt) }
                         .onFailure { Log.w(TAG, "outbox recovery failed", it) }
                         .isSuccess
-                    if (ok) swept = true
-                } else {
-                    guardedFlush(now)
+                    if (!ok) {
+                        delay(PERIODIC_MS)
+                        continue
+                    }
+                    swept = true
                 }
-                delay(PERIODIC_MS)
+                // Drain any wake that predates this DB check so we cannot miss one after it.
+                wakeSignal.tryReceive()
+                when (val decision = guardedWaitDecision(System.currentTimeMillis())) {
+                    is OutboxWaitDecision.RetryAfter -> {
+                        delay(decision.delayMs)
+                        guardedFlush(System.currentTimeMillis())
+                    }
+                    OutboxWaitDecision.ParkUntilSignal -> {
+                        wakeSignal.receive()
+                    }
+                }
             }
         }
     }
 
-    fun flush() { scope.launch { guardedFlush(System.currentTimeMillis()) } }
+    fun flush() {
+        scope.launch {
+            guardedFlush(System.currentTimeMillis())
+            wakeSignal.trySend(Unit)
+        }
+    }
 
     fun resumeAfterVerification(transportId: String) {
         scope.launch {
@@ -91,6 +117,7 @@ class Outbox(
                 sweeper.clearAutoAttempts(transportId)
                 sweeper.flush(System.currentTimeMillis())
             }
+            wakeSignal.trySend(Unit)
         }
     }
 
@@ -104,6 +131,10 @@ class Outbox(
 
     private suspend fun guardedFlush(now: Long) = flushMutex.withLock {
         sweeper.flush(now)
+    }
+
+    private suspend fun guardedWaitDecision(now: Long): OutboxWaitDecision = flushMutex.withLock {
+        sweeper.nextWaitDecision(now, PERIODIC_MS)
     }
 
     companion object {
@@ -141,6 +172,13 @@ internal object OutboxPolicy {
         if (now < started) return false
         return now - started <= AUTO_RETRY_WINDOW_MS
     }
+}
+
+internal sealed class OutboxWaitDecision {
+    /** At least one failed outgoing row is still eligible for auto-retry; wait [delayMs]. */
+    data class RetryAfter(val delayMs: Long) : OutboxWaitDecision()
+    /** Nothing is currently eligible for auto-retry; park until an external event wakes us. */
+    data object ParkUntilSignal : OutboxWaitDecision()
 }
 
 internal interface OutboxStore {
@@ -216,6 +254,19 @@ internal class OutboxSweeper(
 
     suspend fun clearAutoAttempts(transportId: String) {
         store.failedOutgoing().filter { it.transportId == transportId }.forEach { attempts.remove(it.id) }
+    }
+
+    /** Whether the periodic timer should stay armed for another pass or park until woken. */
+    suspend fun nextWaitDecision(now: Long, periodicMs: Long): OutboxWaitDecision {
+        val failed = runCatching { store.failedOutgoing() }.getOrElse { return OutboxWaitDecision.ParkUntilSignal }
+        val hasEligible = failed.any { msg ->
+            OutboxPolicy.eligibleForAutoRetry(msg.firstAttemptAt, now) &&
+                (attempts[msg.id] ?: 0) < OutboxPolicy.MAX_AUTO_ATTEMPTS &&
+                store.getConversation(msg.conversationId) != null &&
+                transports.byId(msg.transportId)?.let { !it.sendingPaused } == true
+        }
+        return if (hasEligible) OutboxWaitDecision.RetryAfter(periodicMs)
+        else OutboxWaitDecision.ParkUntilSignal
     }
 
     private suspend fun expireStaleInFlight(now: Long, startedAt: Long) {

@@ -99,6 +99,7 @@ val ConversationEntity.displayTitle: String
     indices = [
         Index(value = ["conversationId", "timestamp"]),
         Index(value = ["transportId", "externalId"], unique = true),
+        Index(value = ["outgoing", "status"]),
     ]
 )
 data class MessageEntity(
@@ -399,6 +400,10 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE outgoing = 1 AND status = :status ORDER BY timestamp ASC, id ASC")
     suspend fun outgoingWithStatus(status: MessageStatus): List<MessageEntity>
 
+    /** Covering index-only stream of outgoing row ids in [status] to wake the outbox on new failures. */
+    @Query("SELECT id FROM messages WHERE outgoing = 1 AND status = :status ORDER BY id ASC")
+    fun observeOutgoingIdsWithStatus(status: MessageStatus): Flow<List<Long>>
+
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun byId(id: Long): MessageEntity?
 
@@ -499,7 +504,7 @@ interface MessageDao {
 
 @Database(
     entities = [ConversationEntity::class, MessageEntity::class, LinkPreviewEntity::class],
-    version = 13,
+    version = 14,
     exportSchema = false
 )
 abstract class AviaryDatabase : RoomDatabase() {
@@ -608,6 +613,16 @@ internal fun addConversationFlagColumns(columns: Set<String>, exec: (String) -> 
 val MIGRATION_12_13 = object : androidx.room.migration.Migration(12, 13) {
     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
         addConversationFlagColumns(db.columnsOf("conversations"), db::execSQL)
+    }
+}
+
+internal const val CREATE_MESSAGES_OUTGOING_STATUS_INDEX_SQL =
+    "CREATE INDEX IF NOT EXISTS `index_messages_outgoing_status` ON `messages` (`outgoing`, `status`)"
+
+/** v14 adds an index on messages(outgoing, status) for outbox queries. */
+val MIGRATION_13_14 = object : androidx.room.migration.Migration(13, 14) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL(CREATE_MESSAGES_OUTGOING_STATUS_INDEX_SQL)
     }
 }
 

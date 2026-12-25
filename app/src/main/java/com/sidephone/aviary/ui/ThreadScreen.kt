@@ -884,25 +884,22 @@ fun ThreadScreen(
 @Composable
 internal fun VoiceMessage(path: String, mime: String?, tint: Color) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
     var playing by remember(path) { mutableStateOf(false) }
+    var preparing by remember(path) { mutableStateOf(false) }
     var failed by remember(path) { mutableStateOf(false) }
-    // iMessage voice notes are Apple CAF, which MediaPlayer can't open: rewrap them (off the main
-    // thread, cached) into Ogg/ADTS/WAV first. null player = still preparing, or [failed].
-    val player by androidx.compose.runtime.produceState<android.media.MediaPlayer?>(null, path) {
-        val ready = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val playable = com.sidephone.aviary.data.CafAudio.playablePath(path, context.cacheDir)
-                ?: return@withContext null
-            runCatching {
-                android.media.MediaPlayer().apply {
-                    try { setDataSource(playable); prepare() } catch (e: Exception) { release(); throw e }
-                }
-            }.onFailure { android.util.Log.w("VoiceMessage", "can't play $playable", it) }.getOrNull()
+    var player by remember(path) { mutableStateOf<android.media.MediaPlayer?>(null) }
+    val disposed = remember(path) { java.util.concurrent.atomic.AtomicBoolean(false) }
+
+    androidx.compose.runtime.DisposableEffect(path) {
+        disposed.set(false)
+        onDispose {
+            disposed.set(true)
+            runCatching { player?.release() }
+            player = null
         }
-        value = ready
-        if (ready == null) failed = true
-        ready?.setOnCompletionListener { playing = false; runCatching { it.seekTo(0) } }
-        awaitDispose { runCatching { ready?.release() } }
     }
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(vertical = 2.dp),
@@ -916,7 +913,36 @@ internal fun VoiceMessage(path: String, mime: String?, tint: Color) {
                 when {
                     // Couldn't play in-app: hand the file to another app rather than doing nothing.
                     p == null && failed -> openAttachment(context, path, mime ?: "audio/*")
-                    p == null -> Unit
+                    p == null && preparing -> Unit
+                    p == null -> {
+                        preparing = true
+                        // iMessage voice notes are Apple CAF, which MediaPlayer can't open: rewrap
+                        // them (off the main thread, cached) into Ogg/ADTS/WAV lazily on first tap.
+                        scope.launch {
+                            val ready = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                val playable = com.sidephone.aviary.data.CafAudio.playablePath(path, context.cacheDir)
+                                    ?: return@withContext null
+                                runCatching {
+                                    android.media.MediaPlayer().apply {
+                                        try { setDataSource(playable); prepare() } catch (e: Exception) { release(); throw e }
+                                    }
+                                }.onFailure { android.util.Log.w("VoiceMessage", "can't play $playable", it) }.getOrNull()
+                            }
+                            if (disposed.get()) {
+                                runCatching { ready?.release() }
+                                return@launch
+                            }
+                            preparing = false
+                            if (ready == null) {
+                                failed = true
+                                openAttachment(context, path, mime ?: "audio/*")
+                            } else {
+                                ready.setOnCompletionListener { playing = false; runCatching { it.seekTo(0) } }
+                                player = ready
+                                runCatching { ready.start(); playing = true }
+                            }
+                        }
+                    }
                     playing -> { runCatching { p.pause() }; playing = false }
                     else -> runCatching { p.start(); playing = true }
                 }
@@ -2100,7 +2126,30 @@ internal fun VideoPlayerDialog(videoSource: String, onDismiss: () -> Unit) {
             prepare()
         }
     }
-    androidx.compose.runtime.DisposableEffect(player) { onDispose { player.release() } }
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(player, lifecycleOwner) {
+        var resumeOnStart = false
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    resumeOnStart = player.playWhenReady
+                    player.pause()
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                    if (resumeOnStart) {
+                        resumeOnStart = false
+                        player.play()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            player.release()
+        }
+    }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
             AndroidView(
